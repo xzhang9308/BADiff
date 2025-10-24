@@ -12,22 +12,14 @@
 Welcome to the official code repository for NeurIPS 2025 paper "[**BADiff: Bandwidth Adaptive Diffusion Model**]()".
 
 
-## 🚫 Code Availability
+## 🚫 Code Release Status
 
-This repository currently contains **documentation only**.  
-Since this work is partially funded by **Alibaba Group**, the source code is undergoing **internal legal & compliance review**.
+This repository currently hosts documentation only.  
+As this work is partially funded by **Alibaba Group**, the code release is pending internal legal/compliance approval.
 
----
+- Status: **Under Alibaba legal/compliance review**
+- ETA: **Will be released once approval is granted**
 
-### 📌 Current Status
-| Item | State |
-|------|-------|
-| Legal / Compliance Review | 🟡 In progress |
-| Estimated Release | ⏳ Will be open-sourced once approved |
-
----
-
-### ⭐ Stay Notified
 Please **Star / Watch** this repo to get notified immediately once the code is released.
 
 
@@ -40,7 +32,6 @@ Please **Star / Watch** this repo to get notified immediately once the code is r
 BADiff is a bandwidth-adaptive diffusion framework that learns to stop generation early based on an explicit entropy budget, eliminating the need for any post-hoc compression. Instead of always running a fixed number of diffusion steps and then compressing the output with BPG/LIC, BADiff integrates an entropy predictor and a learned stopping policy into the sampling loop, so the model generates only as many steps as needed to reach the target bitrate. This yields faster sampling, better perceptual quality under tight budgets, and precise rate control without cascading a separate codec. BADiff is fully training-compatible with existing UNet-based diffusion backbones and scales without architectural changes, making it a drop-in upgrade for rate-constrained generative applications such as mobile/photo messaging, remote rendering, or generative visual communication.
 
 
-#
 
 
 ## 🔜 TODOs
