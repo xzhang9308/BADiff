@@ -1,4 +1,5 @@
 # BADiff: Bandwidth Adaptive Diffusion Model
+## NeurIPS 2025 Poster
 
 <h5 align="center"> 
 
@@ -12,17 +13,25 @@
 Welcome to the official code repository for NeurIPS 2025 paper "[**BADiff: Bandwidth Adaptive Diffusion Model**]()".
 
 
-## 🚫 Code Release Status
+## 🚫 Code Availability
 
-This repository currently hosts documentation only.  
-As this work is partially funded by **Alibaba Group**, the code release is pending internal legal/compliance approval.
+This repository currently contains **documentation only**.  
+Since this work is partially funded by **Alibaba Group**, the source code is undergoing **internal legal & compliance review**.
 
-- Status: **Under Alibaba legal/compliance review**
-- ETA: **Will be released once approval is granted**
+---
 
-Please **watch / star** this repo to get notified when the code becomes available.
+### 📌 Current Status
+| Item | State |
+|------|-------|
+| Legal / Compliance Review | 🟡 In progress |
+| Estimated Release | ⏳ Will be open-sourced once approved |
 
-Your star means a lot to us in developing this project! ⭐⭐⭐
+---
+
+### ⭐ Stay Notified
+Please **Star / Watch** this repo to get notified immediately once the code is released.
+
+
 
 
 ## 👀 Introduction
@@ -36,7 +45,7 @@ BADiff is a bandwidth-adaptive diffusion framework that learns to stop generatio
 
 
 ## 🔜 TODOs
-- [x] Release training/testing codes.
+- [ ] Release training/testing codes.
 
 
 ## 📂 Contact
