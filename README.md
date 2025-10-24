@@ -1,4 +1,4 @@
-# [NeurIPS 2025] BADiff: Bandwidth Adaptive Diffusion Model
+# BADiff: Bandwidth Adaptive Diffusion Model
 
 <h5 align="center"> 
 
