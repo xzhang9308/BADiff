@@ -15,7 +15,7 @@ Welcome to the official code repository for NeurIPS 2025 paper "[**BADiff: Bandw
 ## 🚫 Code Release Status
 
 This repository currently hosts documentation only.  
-As this work is partially funded by **Alibaba Group**, the code release is pending internal legal / compliance approval.
+As this work is partially funded by **Alibaba Group**, the code release is pending internal legal/compliance approval.
 
 - Status: **Under Alibaba legal/compliance review**
 - ETA: **Will be released once approval is granted**
