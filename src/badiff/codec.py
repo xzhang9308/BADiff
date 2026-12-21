@@ -1,3 +1,8 @@
+# Copyright (c) NTUITIVE. All rights reserved.
+# Licensed under the NTUitive Dual License Agreement.
+# Non-Commercial Use Only.
+# See LICENSE for details.
+
 """Direct JPEG XL. The same RGB source is used for every distance trial."""
 
 import struct

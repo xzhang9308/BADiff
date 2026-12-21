@@ -1,3 +1,8 @@
+# Copyright (c) NTUITIVE. All rights reserved.
+# Licensed under the NTUitive Dual License Agreement.
+# Non-Commercial Use Only.
+# See LICENSE for details.
+
 """Frozen pixel and VQ trajectory policies, and the two trainable U-Net taps.
 
 Module names follow the router and joint checkpoints. The pixel policy's RGB

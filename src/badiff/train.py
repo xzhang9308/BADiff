@@ -1,3 +1,8 @@
+# Copyright (c) NTUITIVE. All rights reserved.
+# Licensed under the NTUitive Dual License Agreement.
+# Non-Commercial Use Only.
+# See LICENSE for details.
+
 """Five-rate BADiff fitting on a frozen backbone and trajectory controller."""
 
 import json

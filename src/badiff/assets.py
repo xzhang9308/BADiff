@@ -1,3 +1,8 @@
+# Copyright (c) NTUITIVE. All rights reserved.
+# Licensed under the NTUitive Dual License Agreement.
+# Non-Commercial Use Only.
+# See LICENSE for details.
+
 """Prepare and verify one frozen public backbone from local files. See WEIGHTS.md."""
 
 import argparse

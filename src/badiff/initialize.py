@@ -1,3 +1,8 @@
+# Copyright (c) NTUITIVE. All rights reserved.
+# Licensed under the NTUitive Dual License Agreement.
+# Non-Commercial Use Only.
+# See LICENSE for details.
+
 """Train a two-budget starting point for the five-rate BADiff fit.
 
 The frozen router provides the first stopping decisions. All stages operate

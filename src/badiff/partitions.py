@@ -1,3 +1,8 @@
+# Copyright (c) NTUITIVE. All rights reserved.
+# Licensed under the NTUitive Dual License Agreement.
+# Non-Commercial Use Only.
+# See LICENSE for details.
+
 """Public sampling configuration, independent of images and trained weights.
 
 Each CelebA-HQ slot is shard * CELEBA_STRIDE + row. The priority list includes

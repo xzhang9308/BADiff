@@ -1,3 +1,8 @@
+# Copyright (c) NTUITIVE. All rights reserved.
+# Licensed under the NTUitive Dual License Agreement.
+# Non-Commercial Use Only.
+# See LICENSE for details.
+
 """BADiff for 256 × 256 images with direct JPEG XL delivery."""
 
 __version__ = "2026.12.21"

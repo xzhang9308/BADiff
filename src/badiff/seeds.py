@@ -1,3 +1,8 @@
+# Copyright (c) NTUITIVE. All rights reserved.
+# Licensed under the NTUitive Dual License Agreement.
+# Non-Commercial Use Only.
+# See LICENSE for details.
+
 """Fixed random seeds for each BADiff training and smoke-test stage."""
 
 # Each (dataset, model) maps a stage name to its seeds by sampler step count.

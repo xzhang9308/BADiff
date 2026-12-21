@@ -1,3 +1,8 @@
+# Copyright (c) NTUITIVE. All rights reserved.
+# Licensed under the NTUitive Dual License Agreement.
+# Non-Commercial Use Only.
+# See LICENSE for details.
+
 """Train the controller's initial priors and adapter from one frozen backbone.
 
 All targets come from the selected backbone, its own seeds and actual JPEG XL
