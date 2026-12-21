@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "badiff"
+description = "Official reimplementation of BADiff: Bandwidth Adaptive Diffusion Model (NeurIPS 2025)"
+readme = "README.md"
+requires-python = ">=3.10"
+dynamic = ["version", "dependencies"]
+
+[project.urls]
+Paper = "https://proceedings.neurips.cc/paper_files/paper/2025/hash/34aec5ab2f99a8f592e0cca4974013f2-Abstract-Conference.html"
+
+[project.scripts]
+badiff = "badiff.__main__:main"
+
+[project.optional-dependencies]
+data = ["pyarrow>=14", "lmdb>=1.4"]
+test = ["pytest>=7", "pyarrow>=14", "lmdb>=1.4"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["badiff"]
+
+[tool.setuptools.dynamic]
+version = {attr = "badiff.__version__"}
+dependencies = {file = ["requirements.txt"]}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

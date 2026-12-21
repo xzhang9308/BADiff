@@ -1,0 +1,11 @@
+torch==2.11.0
+torchvision==0.26.0
+numpy==2.2.6
+scipy==1.15.3
+pillow==12.3.0
+diffusers==0.32.2
+huggingface-hub==0.36.0
+transformers==4.43.4
+safetensors==0.8.0
+lpips==0.1.4
+pytorch-fid==0.3.0
