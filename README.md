@@ -141,7 +141,7 @@ Datasets and pretrained models remain subject to their own licenses.
 If you use BADiff in your research, please cite the paper and the [backbones](WEIGHTS.md) you use.
 
 ```bibtex
-@inproceedings{NEURIPS2025_34aec5ab,
+@inproceedings{zhang2025badiff,
   title     = {{BADiff}: Bandwidth Adaptive Diffusion Model},
   author    = {Zhang, Xi and Zhu, Hanwei and Zhong, Yan and Wang, Jiamang and Lin, Weisi},
   booktitle = {Advances in Neural Information Processing Systems},
