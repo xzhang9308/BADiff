@@ -10,7 +10,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 from .common import HOPS
-from .router import Modulation
+from .router import condition, modulations
 
 FILM_SITES = (11, 19)
 
@@ -39,7 +39,9 @@ class Block(nn.Module):
 
         qkv = self.attn.qkv(residual(tokens, 0)).reshape(n, length, 3, self.heads, -1)
         q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
-        context = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(n, length, width)
+        context = (
+            F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(n, length, width)
+        )
         tokens = tokens + controls[:, 2] * self.attn.proj(context)
         hidden = F.gelu(self.mlp.fc1(residual(tokens, 3)), approximate="tanh")
         return tokens + controls[:, 5] * self.mlp.fc2(hidden)
@@ -130,18 +132,23 @@ def setup(native, root):
     net, decoder = _load(root)
     native.net = net.to(native.device).eval().requires_grad_(False)
     native.decoder = decoder.to(native.device).eval().requires_grad_(False)
-    native.scheduler = Euler(native.times)
     native.scale = 0.18215
+    set_grid(native)
+
+
+def set_grid(native):
+    """Build Euler updates for this horizon using the shared transformer and decoder."""
+    native.scheduler = Euler(native.times)
     steps = native.horizon
-    native.alpha = torch.zeros(1000, device=native.device)
     freq = torch.exp(torch.arange(128, dtype=torch.float32) * (-math.log(10000.0) / 128))
     phase = (torch.arange(steps, 0, -1).float() / steps)[:, None] * freq
-    native.embeddings = torch.cat((phase.cos(), phase.sin()), dim=-1).to(net.device)
+    native.embeddings = torch.cat((phase.cos(), phase.sin()), dim=-1).to(native.device)
     # Half-log-SNR spans of the linear path. At the pure-noise endpoint
     # the first half cell provides a finite reference for the next jump.
     snr = [math.log(max(0.5, i) / (steps - i)) for i in range(steps)]
     edges = [(i, h) for i in range(steps) for h in HOPS if i + h < steps]
     native.flow_grid = SimpleNamespace(
+        half_log_snr=snr,
         spans={(i, h): snr[i + h] - snr[i] for i, h in edges},
         response={(i, h): h / (steps - i) for i, h in edges},
     )
@@ -149,7 +156,11 @@ def setup(native, root):
     native.transitions = {}
     for h in HOPS:
         remaining = torch.arange(steps, h, -1, device=native.device, dtype=torch.float32)
-        native.transitions[h] = (h / remaining, torch.ones_like(remaining), (remaining - h) / steps)
+        native.transitions[h] = (
+            h / remaining,
+            torch.ones_like(remaining),
+            (remaining - h) / steps,
+        )
 
 
 class FlowJoint(nn.Module):
@@ -157,10 +168,9 @@ class FlowJoint(nn.Module):
         super().__init__()
         self.head = head
         self.raw_step = raw_step
-        self.film = nn.ModuleList(Modulation(1024) for _ in FILM_SITES)
+        self.film = modulations(1024 for _ in FILM_SITES)
 
     def predict(self, native, state, index, seed, cap, stage):
-        budget = (cap - 12800) / 2560
-        controls = state.new_tensor([budget, (index + 1) / native.horizon, stage, budget * stage])
+        controls = condition(native, state, index, cap, stage)
         v = native.epsilon(state, native.times[index], (self.film, controls))
         return v, state - (1 - index / native.horizon) * v

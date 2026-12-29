@@ -6,20 +6,17 @@
 """BADiff on trailing pixel DDIM grids."""
 
 from contextlib import nullcontext
-from pathlib import Path
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
 from .common import (
-    SEED,
     Residual,
     Sampler,
     history_scale,
     timesteps,
 )
-from .router import Joint, TrajectoryModel
 
 
 class PixelPyramid(nn.Module):
@@ -28,15 +25,20 @@ class PixelPyramid(nn.Module):
     def __init__(self):
         super().__init__()
         self.blocks = nn.ModuleList(Residual(3) for _ in range(3))
+        self.adjust = nn.Linear(3, 3, bias=False)
+        nn.init.zeros_(self.adjust.weight)
 
-    def forward(self, image, cap, progress):
+    def forward(self, image, cap, progress, grid_info):
+        original = image
         for scale, adapter in zip((4, 2, 1), self.blocks, strict=True):
             x = F.avg_pool2d(image, scale)
             residual = adapter(x, cap, progress) - x
             image = image + F.interpolate(
                 residual, size=image.shape[-2:], mode="bilinear", align_corners=False
             )
-        return image.clamp(-1, 1)
+        base = image.clamp(-1, 1)
+        gain = self.adjust(grid_info).tanh().view(1, 3, 1, 1)
+        return (base + 0.25 * gain * (base - original)).clamp(-1, 1)
 
 
 class PixelBackbone:
@@ -121,7 +123,11 @@ class DDIM(Sampler):
         return result.pred_original_sample.clamp(-1, 1).float()
 
     def _readout(self, clean, pos, cap):
-        return (self.model.head(clean.float(), cap, pos / self.horizon),)
+        return (
+            self.model.head(
+                clean.float(), cap, pos / self.horizon, self.native.grid_info[pos - 1]
+            ),
+        )
 
     def _advance(self, eps, clean, corrected, index, hop, cap, history, profile):
         """Apply learned feedback and the history correction to a DDIM jump."""
@@ -141,26 +147,3 @@ class DDIM(Sampler):
                 gain *= history_scale(profile, progress)
             result = result + gain * (clean.float() - prior_clean)
         return result
-
-
-@torch.inference_mode(False)
-def build(
-    backbone: Path,
-    router: Path,
-    initial: Path | None,
-    steps: int,
-    device: torch.device,
-    *,
-    seed=SEED,
-):
-    native = PixelBackbone(backbone, steps, device)
-    controller = TrajectoryModel(steps)
-    state = torch.load(router, map_location="cpu", weights_only=True)
-    controller.load_state_dict(state)
-    controller.to(device).eval().requires_grad_(False)
-    with torch.random.fork_rng(devices=[]):
-        torch.default_generator.manual_seed(seed)
-        model = Joint(native, PixelPyramid(), raw_step).to(device)
-    if initial is not None:
-        model.load_state_dict(torch.load(initial, map_location="cpu", weights_only=True))
-    return DDIM(native, controller, model.eval())

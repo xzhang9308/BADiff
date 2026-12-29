@@ -16,7 +16,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from .common import CAPS
+from .common import ALLOWED
 
 
 def chunk(name, payload):
@@ -77,17 +77,24 @@ def _run(*cmd):
 def encode(raw, cap, *, required=True):
     """Encode, verify the byte limit and decode. Training uses a straight-through gradient."""
     if (
-        cap not in CAPS
+        type(cap) is not int
+        or cap not in ALLOWED
         or raw.shape != (1, 3, 256, 256)
         or not raw.detach().abs().amax().item() <= 1.00001
     ):
         raise ValueError("Expected a supported cap and one RGB image in [-1, 1]")
-    pixels = ((raw.detach().clamp(-1, 1) + 1) * 127.5).round().byte()[0].permute(1, 2, 0).cpu().numpy()
+    pixels = (
+        ((raw.detach().clamp(-1, 1) + 1) * 127.5).round().byte()[0].permute(1, 2, 0).cpu().numpy()
+    )
     with TemporaryDirectory() as tmp:
         source, output = Path(tmp) / "source.png", Path(tmp) / "decoded.ppm"
         source.write_bytes(png(pixels))
         with Image.open(source) as check:
-            if check.mode != "RGB" or check.size != (256, 256) or check.tobytes() != pixels.tobytes():
+            if (
+                check.mode != "RGB"
+                or check.size != (256, 256)
+                or check.tobytes() != pixels.tobytes()
+            ):
                 raise ValueError("JPEG XL input does not match the generated pixels")
         packets = {}
 

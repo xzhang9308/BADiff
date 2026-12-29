@@ -16,9 +16,11 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from . import RATES
-from .seeds import STAGE_SEEDS
 
-SEED = 309014
+STAGE = 28122026
+GRIDS = (100, 150, 200, 250, 300, 350, 400)
+TEST = GRIDS + (125, 275, 375, 500)
+ALLOWED = range(2048, 16385)
 STEPS = (100, 200, 500)
 CAPS = tuple(int(rate * 256 * 256 / 8) for rate in RATES)
 HOPS = (1, 2, 4, 8)
@@ -26,24 +28,13 @@ EARLIEST = 68
 WINDOW = 5
 
 
-def stage_seed(dataset, model, steps, stage):
-    """Return the fixed seed for a supported recipe and stage."""
-    if type(steps) is not int:
-        raise ValueError("Expected an integer step count")
-    try:
-        return STAGE_SEEDS[dataset, model][stage][steps]
-    except (KeyError, TypeError):
-        raise ValueError(
-            f"No seed for {dataset!r}, {model!r}, {steps} steps, stage {stage!r}"
-        ) from None
-
-
 def timesteps(steps, latent):
-    """The underlying 1,000 diffusion times use leading VQ or trailing pixel spacing."""
-    if type(steps) is not int or steps not in STEPS:
-        raise ValueError(f"Expected a step count in {STEPS}")
-    stride = 1000 // steps
-    return tuple(range(1000 - stride if latent else 999, -1, -stride))
+    """Round each target time independently for grids that do not divide 1,000."""
+    if type(steps) is not int or steps not in TEST:
+        raise ValueError(f"Expected a step count in {TEST}")
+    if latent:
+        return tuple(round(1000 * k / steps) for k in reversed(range(steps)))
+    return tuple(round(1000 * k / steps) - 1 for k in range(steps, 0, -1))
 
 
 def digest(path):
@@ -184,7 +175,7 @@ class Residual(nn.Module):
 
 
 class Sampler:
-    """Share the online rule and differentiable tail replay across both backbones."""
+    """Share the online rule and differentiable tail replay across backbones."""
 
     def __init__(self, native, policy, model):
         policy.check_grid(native)
@@ -197,9 +188,11 @@ class Sampler:
     def _corrected(self, clean, progress, cap):
         return self.policy.adapter.predict(clean, progress, cap)
 
+    allowed_caps = ALLOWED
+
     @torch.no_grad()
     def _walk(self, seed, cap, decide, capture, trace):
-        if type(cap) is not int or cap not in CAPS:
+        if type(cap) is not int or cap not in self.allowed_caps:
             raise ValueError("Unexpected byte budget")
         profile = sampling_profile(seed) if trace else "constant"
         state = self.native.initial(seed)
@@ -235,7 +228,10 @@ class Sampler:
                     # Stream decoded candidates to calibration instead of holding
                     # up to 161 full-resolution images on a 500-step grid.
                     yield dict(
-                        pos=pos, calls=calls, control=control, images=self._readout(clean, pos, cap)
+                        pos=pos,
+                        calls=calls,
+                        control=control,
+                        images=self._readout(clean, pos, cap),
                     )
                     if pos == self.horizon:
                         return
@@ -245,7 +241,9 @@ class Sampler:
                     return
             choices = valid_hops(index, self.horizon)
             hop = choices[int(step["route_logits"][0, : len(choices)].argmax())]
-            state = self._advance(eps, clean, step["corrected"], index, hop, cap, history, profile)
+            state = self._advance(
+                eps, clean, step["corrected"], index, hop, cap, history, profile
+            )
             thumbnail, history = step["thumbnail"], (index, clean.detach().float())
             index += hop
 
@@ -257,7 +255,7 @@ class Sampler:
 
     def mid_loss(self, frame, seed, cap, target):
         index = frame["mid_index"]
-        state = frame["mid_state"].to(self.native.alpha.device)
+        state = frame["mid_state"].to(self.native.device)
         _, clean = self.model.predict(
             self.native, state, index, seed, cap, (index + 1) / self.horizon
         )
@@ -280,8 +278,8 @@ class Sampler:
             or any(b - a not in HOPS for a, b in pairwise(indices))
         ):
             raise ValueError("Invalid training tail")
-        history = prior, frame["previous_clean"].to(self.native.alpha.device)
-        state = frame["state"].to(self.native.alpha.device)
+        history = prior, frame["previous_clean"].to(self.native.device)
+        state = frame["state"].to(self.native.device)
         for k, index in enumerate(indices):
             progress = (index + 1) / self.horizon
             args = self.native, state, index, seed, cap, progress

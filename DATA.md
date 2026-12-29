@@ -2,7 +2,7 @@
 
 Install the `data` extra with `python -m pip install '.[data]'` from the project root. Prepare only the domains you plan to run. Obtain their source files under the applicable terms. All preparation commands read local files and write a new directory. They do not modify the source dataset.
 
-Each domain has **2,048 training images and 4,096 disjoint FID reference images** at 256 × 256 RGB. The [preparation code](src/badiff/data.py) writes numbered PNGs in `train/` and `reference/`, with ordered source IDs, pixel hashes and PNG checksums in `splits.json`. Use the dataset key as the final directory name. You can share this prepared input across models and sampling grids. Train each BADiff model independently.
+Each domain has **2,048 training images and 4,096 disjoint FID reference images** at 256 × 256 RGB. The [preparation code](src/badiff/data.py) writes numbered PNGs in `train/` and `reference/`, with ordered source IDs, pixel hashes and PNG checksums in `splits.json`. Use the dataset key as the final directory name. All backbones for a dataset use the same split. Each model and dataset pair has one training run across all seven schedules.
 
 ## CelebA-HQ
 

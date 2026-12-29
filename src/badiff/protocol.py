@@ -3,51 +3,27 @@
 # Non-Commercial Use Only.
 # See LICENSE for details.
 
-"""Bind a BADiff run to one recipe, its inputs and the installed source."""
+"""One training identity per model and dataset, independent of the inference grid."""
 
 import json
 import shutil
 from pathlib import Path
 
-from . import __version__
-from .assets import PUBLIC, EXTENDED, verify_backbone
-from .common import CAPS, STEPS, digest, stage_seed, timesteps
+from . import __version__, shared
+from .assets import PUBLIC, verify_backbone
+from .common import ALLOWED, CAPS, GRIDS, STAGE, TEST, digest
 from .data import verified_files
+from .train import write_json
 
 MODELS = ("ddim", "ldm", "dit")
 DATASETS = ("celeba", "church", "bedroom", "ffhq")
 
-# Explicit, permanent block numbers keep RNG streams stable if the catalog changes.
-# Each domain reserves 4,000 seeds and each grid reserves 1,000 within that block.
-BLOCKS = {
-    ("celeba", "ddim"): 0,
-    ("church", "ddim"): 1,
-    ("bedroom", "ddim"): 2,
-    ("celeba", "ldm"): 3,
-    ("bedroom", "dit"): 4,
-    ("bedroom", "ldm"): 5,
-    ("celeba", "dit"): 6,
-    ("church", "dit"): 7,
-    ("church", "ldm"): 8,
-    ("ffhq", "dit"): 10,
-    ("ffhq", "ldm"): 11,
-}
-GRIDS = {100: 1, 200: 2, 500: 3}
-
 
 def settings():
     for model in MODELS:
-        for steps in STEPS:
-            for dataset in DATASETS:
-                if (dataset, model) in PUBLIC:
-                    yield dataset, model, steps
-
-
-def teacher_seeds(dataset, model, steps):
-    if (dataset, model, steps) not in settings():
-        raise ValueError("Unsupported recipe. Run 'badiff list' for the supported settings.")
-    start = 800000 + 4000 * BLOCKS[dataset, model] + 1000 * GRIDS[steps]
-    return range(start, start + 128)
+        for dataset in DATASETS:
+            if (dataset, model) in PUBLIC:
+                yield dataset, model
 
 
 def codec_hashes():
@@ -60,14 +36,10 @@ def codec_hashes():
     return files
 
 
-def describe(args):
+def describe(args, data_hash, training_workers):
+    from .grids import grid_times
+
     source = Path(__file__).resolve().parent
-    seeds = teacher_seeds(args.dataset, args.model, args.steps)
-    if args.command == "sample":
-        # The original split is bound to the trained weights. No images are needed here.
-        data_hash = json.loads((args.run / "identity.json").read_text())["data"]
-    else:
-        data_hash = digest(args.data / "splits.json")
     return dict(
         protocol="BADiff",
         version=__version__,
@@ -75,48 +47,67 @@ def describe(args):
         codecs=codec_hashes(),
         dataset=args.dataset,
         model=args.model,
-        steps=args.steps,
-        grid=list(timesteps(args.steps, args.model != "ddim")),
-        caps=list(CAPS),
         backbone=verify_backbone(args.backbone, args.dataset, args.model),
         data=data_hash,
-        controller_seed=stage_seed(args.dataset, args.model, args.steps, "controller"),
-        teacher_seeds=[seeds.start, seeds.stop],
+        grids={str(n): list(grid_times(args.model, n)) for n in GRIDS},
+        byte_range=[ALLOWED.start, ALLOWED.stop - 1],
         training=dict(
+            workers=training_workers,
+            seed=STAGE,
             real=2048,
-            teachers=128,
-            distill=1920,
-            rounds=2,
-            round_size=48,
-            updates=768,
-            initialize=64,
-            calibrate=768,
-            joint=512,
-            distribution=1.08,
+            seed_ranges={
+                key: [seeds.start, seeds.stop]
+                for key, seeds in (
+                    ("teachers", shared.TEACHERS),
+                    ("initialize", shared.INIT),
+                    ("calibration", shared.CAL),
+                    ("joint", shared.TAIL),
+                    ("final_calibration", shared.RECAL),
+                )
+            },
         ),
-        evaluation=dict(reference=4096, paired=2048, start=19300000),
+        evaluation=dict(
+            steps=list(TEST), caps=list(CAPS), reference=4096, paired=2048, start=19300000
+        ),
     )
 
 
-def bind_run(args):
-    expected = f"{args.dataset}-{args.model}{args.steps}"
-    if args.run.name != expected or args.run.is_symlink() or args.data.name != args.dataset:
-        raise ValueError("Inconsistent dataset or run path")
-    inputs = describe(args)
-    if args.command != "sample":
-        split = "train" if args.command == "start" else "reference"
-        args.files = verified_files(args.data, args.dataset, split)
-    manifest = args.run / "identity.json"
-    if args.command == "start" and not args.resume:
+def bind_run(args, world=1, rank=0):
+    """Check the input split and immutable training recipe before using cached tensors."""
+    training = args.command == "start"
+    fresh = training and not args.resume
+    if args.run.is_symlink() or (args.dataset, args.model) not in settings():
+        raise ValueError("Unexpected run path or unsupported model and dataset")
+    manifest = args.run / "recipe.json"
+    previous = None if fresh else json.loads(manifest.read_text())
+    if args.command == "sample":
+        data_hash = previous["data"]
+    else:
+        data_hash = digest(args.data / "splits.json")
+        if rank == 0:
+            verified_files(args.data, args.dataset, "train" if training else "reference")
+    workers = world if training else previous["training"]["workers"]
+    expected = describe(args, data_hash, workers)
+    if fresh and rank == 0:
         args.run.mkdir(parents=True, exist_ok=False)
-        with manifest.open("x") as f:
-            json.dump(inputs, f, indent=2)
-    elif json.loads(manifest.read_text()) != inputs:
-        raise ValueError("Unrecognized run, grid, data, backbone, codec or code")
+        write_json(manifest, expected)
+    shared.barrier()
+    if json.loads(manifest.read_text()) != expected:
+        raise ValueError("Run does not match the model, data, source, codec or training workers")
     args.identity = digest(manifest)
-    args.checkpoint = args.run / "train"
-    args.router = args.run / "pretrain" / "model.pt"
-    args.initial = args.run / "pretrain" / "initial.pt"
-    args.real = args.data / "train"
-    args.reference = args.data / "reference"
-    print("Verified", expected, "identity", args.identity, flush=True)
+    if not training:
+        args.checkpoint = args.run / f"steps-{args.steps}"
+        args.reference = args.data / "reference"
+        args.identity += "-" + digest(args.run / "shared.pt")
+
+
+def check_state(state, recipe, family, dataset):
+    if (
+        state.get("recipe") != recipe
+        or state.get("family") != family
+        or state.get("dataset") != dataset
+        or state.get("train_grids") != list(GRIDS)
+        or state.get("byte_range") != [ALLOWED.start, ALLOWED.stop - 1]
+        or not {"policy", "model", "stop"} <= state.keys()
+    ):
+        raise ValueError("The shared checkpoint does not match this training recipe")

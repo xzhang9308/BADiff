@@ -3,7 +3,7 @@
 # Non-Commercial Use Only.
 # See LICENSE for details.
 
-"""Paired full-sampling and BADiff evaluation. Measure every request."""
+"""Compare BADiff with full sampling at the same seeds and JPEG XL budgets."""
 
 import json
 import os
@@ -18,10 +18,12 @@ import torch.distributed as dist
 
 from .codec import encode
 from .common import CAPS, digest
-from .metrics import FidReference, encoder, paired_fid, real_features
+from .metrics import DIMS, FidReference, encoder, paired_fid, real_features
 from .train import bind, load_record, save_record, write_json
 
 START = 19300000
+REQUESTS = 2048
+REFERENCE = 4096
 ARMS = ("badiff", "full")
 
 
@@ -40,15 +42,15 @@ def _other_processes(device):
     return sorted(pids - {os.getpid()})
 
 
-def _isolated_measure(engine, decide, net, seed, device):
+def _isolated_measure(engine, rule, net, seed, device):
     """Retry all ten requests together when another process shares this GPU."""
     if device.type != "cuda":
-        return measure(engine, decide, net, seed, device)
+        return measure(engine, rule, net, seed, device, timing=True)
     discarded = 0
     while True:
         other = _other_processes(device)
         if not other:
-            times, features = measure(engine, decide, net, seed, device)
+            times, features = measure(engine, rule, net, seed, device, timing=True)
             other = _other_processes(device)
             if not other:
                 times["discarded"] = discarded
@@ -58,73 +60,138 @@ def _isolated_measure(engine, decide, net, seed, device):
         sleep(10)
 
 
+def _generate(engine, rule, seed, cap, now):
+    """Count U-Net or DiT forwards independently of the controller's exit position."""
+    calls = 0
+
+    def count(module, inputs):
+        nonlocal calls
+        calls += 1
+
+    hook = engine.native.net.register_forward_pre_hook(count)
+    try:
+        start = now()
+        if cap is None:
+            raw = engine.teacher(seed)
+            expected = pos = engine.horizon
+        else:
+            (raw,), route, _ = engine.generate(seed, cap, rule)
+            expected, pos = route["calls"], route["pos"]
+        elapsed = now() - start
+    finally:
+        hook.remove()
+    if not 0 < calls == expected <= pos <= engine.horizon:
+        raise ValueError("Inconsistent denoising forward count")
+    return raw, calls, elapsed
+
+
 @torch.inference_mode()
-def measure(engine, decide, net, seed, device):
+def measure(engine, rule, net, seed, device, *, timing=False):
+    """Run both arms on one device, sharing only the uncompressed full endpoint."""
+
     def now():
+        if not timing:
+            return 0.0
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         return perf_counter()
 
     order = [(cap, arm) for cap in CAPS for arm in ARMS]
     Random(seed).shuffle(order)
-    times = {str(c): {} for c in CAPS}
+    records = {str(c): {} for c in CAPS}
     frames = {}
+    full = None
     for cap, arm in order:
         key = str(cap)
         if arm == "badiff":
-            start = now()
-            (raw,), route, _ = engine.generate(seed, cap, decide)
-            rendered = now()
-            generation = rendered - start
-            calls = route["calls"]
+            raw, calls, generation = _generate(engine, rule, seed, cap, now)
+            frames["raw_" + key] = raw
         else:
-            # Run the full teacher once and charge its entire cost to each budget.
-            if "native" not in frames:
-                start = now()
-                frames["native"] = engine.teacher(seed)
-                full_time = now() - start
-            raw = frames["native"]
-            generation = full_time
-            calls = engine.horizon
-            rendered = now()
+            # Charge the entire full trajectory to each independently encoded image.
+            if full is None:
+                full = _generate(engine, rule, seed, None, now)
+            raw, calls, generation = full
+            frames["native"] = raw
+        rendered = now()
         delivery = encode(raw, cap, required=False)
         coding = now() - rendered
-        times[key][arm] = dict(
-            generation=generation,
-            coding=coding,
-            seconds=generation + coding,
-            calls=calls,
-            bytes=len(delivery.packet),
-            attempts=delivery.attempts,
-        )
-        if arm == "badiff":
-            frames["raw_" + key] = raw
+        size = len(delivery.packet)
+        if size > cap or (size == 0) != (delivery.decoded is None):
+            raise ValueError("Invalid packet or delivery outside budget")
+        row = dict(calls=calls, bytes=size, attempts=delivery.attempts)
+        if timing:
+            row.update(generation=generation, coding=coding, seconds=generation + coding)
+        records[key][arm] = row
         if delivery.decoded is not None:
             frames[arm + "_" + key] = delivery.decoded
-    features = {
-        name: net((image.float() + 1) / 2)[0].flatten().cpu().clone()
-        for name, image in frames.items()
-    }
-    return times, features
+
+    features = {}
+    for name, image in frames.items():
+        feature = net((image.float() + 1) / 2)[0].flatten().cpu().clone()
+        if feature.shape != (DIMS,) or not torch.isfinite(feature).all():
+            raise ValueError("Invalid Inception feature")
+        features[name] = feature
+    return records, features
 
 
-def interval(samples):
-    return np.percentile(samples, [2.5, 97.5]).tolist()
+def summarize(samples, cap, ref):
+    """Pair FID by delivered seed. Count all denoising work, including failures."""
+    key = str(cap)
 
-
-def stats(samples, cap, ref):
     def features(label):
         return {s: np.asarray(vec[label]) for s, (_, vec) in samples.items() if label in vec}
 
-    b = str(cap)
-    arms, times = {}, {}
-    for name in ARMS:
-        vals = [r[b][name] for r, _ in samples.values()]
-        times[name] = np.array([[r["generation"], r["seconds"]] for r in vals])
-        summary = {k: fmean(r[k] for r in vals) for k in ("generation", "coding", "seconds")}
-        summary["calls"] = fmean(r["calls"] for r in vals)
-        bpp = [r["bytes"] * 8 / 256**2 for r in vals if r["bytes"]]
-        arms[name] = dict(**summary, actual_bpp=fmean(bpp) if bpp else None, delivered=len(bpp))
+    paired = []
+    for seed, (record, vec) in samples.items():
+        for arm in ARMS:
+            item = record[key][arm]
+            size, calls = item["bytes"], item["calls"]
+            if not 0 <= size <= cap or (size > 0) != (arm + "_" + key in vec):
+                raise ValueError("Inconsistent delivery or byte budget")
+            if type(calls) is not int or calls <= 0:
+                raise ValueError("Expected a positive denoising call count")
+        if all(record[key][arm]["bytes"] for arm in ARMS):
+            paired.append(seed)
+
+    arms = {}
+    for arm in ARMS:
+        items = [r[key][arm] for r, _ in samples.values()]
+        matched = [samples[s][0][key][arm] for s in paired]
+        delivered = sum(item["bytes"] > 0 for item in items)
+        arms[arm] = dict(
+            calls=fmean(item["calls"] for item in items),
+            paired_calls=fmean(item["calls"] for item in matched) if matched else None,
+            actual_bpp=fmean(item["bytes"] for item in matched) / 8192 if matched else None,
+            delivered=delivered,
+            delivery_rate=delivered / len(items),
+        )
+
+    delta = arms["badiff"]["calls"] - arms["full"]["calls"]
+    return dict(
+        target_bpp=cap / 8192,
+        requests=len(samples),
+        arms=arms,
+        delta_calls=delta,
+        calls_percent=100 * delta / arms["full"]["calls"],
+        **paired_fid(
+            ref,
+            features("raw_" + key),
+            features("native"),
+            features("badiff_" + key),
+            features("full_" + key),
+        ),
+    )
+
+
+def stats(samples, cap, ref):
+    result = summarize(samples, cap, ref)
+    arms = result["arms"]
+    times = {}
+    for arm in ARMS:
+        vals = [r[str(cap)][arm] for r, _ in samples.values()]
+        times[arm] = np.array([[r["generation"], r["seconds"]] for r in vals])
+        for k in ("generation", "coding", "seconds"):
+            arms[arm][k] = fmean(r[k] for r in vals)
 
     # Resample whole paired requests, including codec rejections. Retain both
     # columns together and use the same resampling indices at each budget.
@@ -134,87 +201,90 @@ def stats(samples, cap, ref):
         indices = rng.integers(len(samples), size=(256, len(samples)))
         ratios.append(times["full"][indices].mean(1) / times["badiff"][indices].mean(1))
     boot = np.concatenate(ratios)
-    result = dict(
-        arms=arms,
-        target_bpp=cap * 8 / 256**2,
-        requests=len(samples),
+    result.update(
         speedup=arms["full"]["seconds"] / arms["badiff"]["seconds"],
         generation_speedup=arms["full"]["generation"] / arms["badiff"]["generation"],
-        speedup_95=interval(boot[:, 1]),
-        generation_speedup_95=interval(boot[:, 0]),
-        **paired_fid(
-            ref,
-            features("raw_" + b),
-            features("native"),
-            features("badiff_" + b),
-            features("full_" + b),
-        ),
+        speedup_95=np.percentile(boot[:, 1], [2.5, 97.5]).tolist(),
+        generation_speedup_95=np.percentile(boot[:, 0], [2.5, 97.5]).tolist(),
     )
-
-    paired = result["paired"]
-    delta = paired["delta"]
-    result["both_improved"] = None if delta is None else delta < 0 and result["speedup"] > 1
-    interval_fid = paired.get("paired_jackknife_95")
-    result["fid_uncertain"] = interval_fid is None or bool(interval_fid[0] <= 0 <= interval_fid[1])
-    result["speedup_uncertain"] = result["speedup_95"][0] <= 1 <= result["speedup_95"][1]
     return result
 
 
-def evaluate(engine, decide, args, device, world, rank):
-    """Keep one atomic CPU record per paired seed, independent of rank progress."""
-    if engine.horizon != args.steps or not 2 <= args.count <= 2048:
-        raise ValueError("Invalid evaluation grid or sample count")
-    root = args.output.with_suffix(".samples")
-    manifest = root / "evaluation.json"
+def _barrier():
+    if dist.is_initialized():
+        dist.barrier()
+
+
+def collect(args, engine, rule, device, milestones, *, timing):
+    """Shard by seed, then reduce only verified records in ascending seed order."""
+    if engine.horizon != args.steps:
+        raise ValueError("The evaluation step count differs from the sampler")
+    rank, world = (dist.get_rank(), dist.get_world_size()) if dist.is_initialized() else (0, 1)
     protocol = dict(
         identity=args.identity,
         dataset=args.dataset,
         model=args.model,
         steps=args.steps,
-        requests_per_rate=args.count,
         start=START,
-        workers=world,
         caps=list(CAPS),
-        checkpoint=digest(args.checkpoint / "config.json"),
+        reference=REFERENCE,
+        timing=timing,
     )
+    root = args.checkpoint / ("eval.samples" if timing else "quality")
+    manifest = root / "protocol.json"
+    if timing:
+        protocol.update(workers=world, requests_per_rate=REQUESTS)
     if rank == 0:
-        root.mkdir(parents=True, exist_ok=args.resume)
-        bind(manifest, protocol, args.resume)
-        if args.output.exists():
-            old = json.loads(args.output.read_text())
-            if not args.resume or old["evaluation_manifest"] != digest(manifest):
-                raise ValueError("Mismatched evaluation summary")
-    if world > 1:
-        dist.barrier()
+        resume = not timing or args.resume
+        root.mkdir(parents=True, exist_ok=resume)
+        bind(manifest, protocol, resume)
+        output = args.checkpoint / "eval.json"
+        if timing and output.exists():
+            old = json.loads(output.read_text())
+            if not resume or old["source"] != digest(manifest):
+                raise ValueError("Mismatched timing summary")
+    _barrier()
     if json.loads(manifest.read_text()) != protocol:
         raise ValueError("Inconsistent evaluation inputs across ranks")
     source = digest(manifest)
     net = encoder(device)
     if rank == 0:
-        reference = FidReference(real_features(args.reference, 4096, net, device))
-    # One untimed warmup per rank, strictly outside the test interval.
-    measure(engine, decide, net, START + 4096 + rank, device)
-    if world > 1:
-        dist.barrier()
-    seeds = range(START, START + args.count)
-    for i, seed in enumerate(seeds[rank::world], 1):
-        path = root / f"{seed}.pt"
-        if not (args.resume and path.exists()):
-            sample = _isolated_measure(engine, decide, net, seed, device)
-            save_record(path, dict(source=source, seed=seed), sample)
-        if i % 16 == 0:
-            print(f"rank {rank} completed {i} seeds", flush=True)
-    if world > 1:
-        dist.barrier()
-    if rank != 0:
-        return
-    # Re-open the exact expected seed set, verifying provenance and file hashes.
-    # No GPU tensors or distributed object gathering are needed for aggregation.
-    samples = {s: load_record(root / f"{s}.pt", dict(source=source, seed=s)) for s in seeds}
-    results = dict(
-        **protocol,
-        evaluation_manifest=source,
-        rates=[stats(samples, c, reference) for c in CAPS],
-    )
-    write_json(args.output, results)
-    print(f"Wrote {args.output}", flush=True)
+        reference = FidReference(real_features(args.reference, REFERENCE, net, device))
+        samples = {}
+    if timing:
+        # Untimed warmup strictly outside the evaluation seed interval.
+        measure(engine, rule, net, START + 4096 + rank, device)
+    _barrier()
+    previous = 0
+    for count in milestones:
+        seeds = range(START + previous, START + count)
+        for i, seed in enumerate(seeds[rank::world], 1):
+            path = root / f"{seed}.pt"
+            if not path.exists():
+                sample = (_isolated_measure if timing else measure)(engine, rule, net, seed, device)
+                save_record(path, dict(source=source, seed=seed), sample)
+            if i % 16 == 0:
+                print(f"rank {rank} completed seed {seed}", flush=True)
+        _barrier()
+        if rank == 0:
+            for seed in seeds:
+                path = root / f"{seed}.pt"
+                samples[seed] = load_record(path, dict(source=source, seed=seed))
+            summarize_rate = stats if timing else summarize
+            rates = [summarize_rate(samples, cap, reference) for cap in CAPS]
+            path = output if timing else root / f"fid-{count}.json"
+            write_json(path, dict(**protocol, source=source, requests=count, rates=rates))
+            print(
+                "Wrote",
+                path,
+                "paired FID deltas",
+                [r["paired"]["delta"] for r in rates],
+                flush=True,
+            )
+        _barrier()
+        previous = count
+
+
+def run(args, engine, rule, device):
+    """Evaluate on exclusive GPUs with synchronized generation and codec timing."""
+    collect(args, engine, rule, device, (REQUESTS,), timing=True)

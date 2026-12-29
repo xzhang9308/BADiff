@@ -6,20 +6,21 @@
 import pytest
 import torch
 
-from badiff import flow, ldm
+from badiff import flow, grids, ldm
 from badiff.common import timesteps
 from badiff.extended import FourChannelPolicy
+from badiff.router import modulations
 
 
-def test_four_channel():
+def test_four_channel(native):
     assert ldm.policy_for("church-ldm") is FourChannelPolicy
     assert ldm.policy_for("celeba-dit") is FourChannelPolicy
     for dataset in ("celeba", "bedroom", "ffhq"):
         assert ldm.policy_for(f"{dataset}-ldm") is ldm.NativeTrajectoryModel
-    policy = FourChannelPolicy(200)
+    policy = FourChannelPolicy(grids._view(native, "dit", 200))
     x = torch.randn(1, 4, 32, 32)
     out = policy.step(x, 0.4, 10240)
-    assert out["control"].shape == (1, 38)
+    assert out["control"].shape == (1, 41)
     torch.testing.assert_close(out["control"][:, 29], out["stop_logit"])
     torch.testing.assert_close(policy.hop_adjust(x, out["corrected"], 0.4, 10240, 2), x)
 
@@ -30,7 +31,9 @@ def test_flow():
     for i, t in enumerate(e.timesteps):
         r = e.step(v, t, x)
         torch.testing.assert_close(r.prev_sample, x - v / 200)
-        torch.testing.assert_close(r.pred_original_sample + (1 - (i + 1) / 200) * v, r.prev_sample)
+        torch.testing.assert_close(
+            r.pred_original_sample + (1 - (i + 1) / 200) * v, r.prev_sample
+        )
 
 
 @pytest.fixture
@@ -65,3 +68,19 @@ def test_flow_jumps(native):
                 float(r[i]), native.flow_grid.response[i, hop], rtol=1e-6, atol=1e-7
             )
             assert native.flow_grid.spans[i, hop] > 0
+
+
+def test_transformer_film_sites():
+    """Check real attention and AdaLN blocks with a reduced token width."""
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(471)
+        model = flow.FlowDiT(1, width=16, depth=20, heads=2).requires_grad_(False)
+        layers = modulations(16 for _ in flow.FILM_SITES)
+        x, embedding, controls = torch.randn(1, 4, 32, 32), torch.randn(1, 256), torch.randn(7)
+        initial = model(x, embedding)
+        value = model(x, embedding, modulation=(layers, controls))
+        assert value.shape == x.shape
+        torch.testing.assert_close(value, initial)
+        value.square().mean().backward()
+        for layer in layers:
+            assert layer.layers[-1].weight.grad.norm() > 0

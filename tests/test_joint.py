@@ -3,218 +3,189 @@
 # Non-Commercial Use Only.
 # See LICENSE for details.
 
-"""Exercise interruption, integrity checks and paired evaluation on CPU."""
+"""Offline trajectory, cross-grid restore and replay checks with small frozen networks."""
 
-import json
-import sys
-import unittest
-from contextlib import ExitStack
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from types import SimpleNamespace as NS
-from unittest.mock import patch
+import math
+from types import SimpleNamespace
 
 import pytest
 import torch
 from torch import nn
 
-from badiff import evaluate, initialize, train
-from badiff.common import CAPS, STEPS, stage_seed
-from badiff.protocol import PUBLIC, teacher_seeds
+from badiff import compvis, ddim, flow, grids, ldm
+from badiff.assets import PUBLIC
+from badiff.common import GRIDS, TEST
 
 
-class _Engine:
-    horizon = 100
+class Decoder(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+        self.channels = channels
+        self.config = SimpleNamespace(block_out_channels=tuple(reversed(channels)))
+        blocks = [SimpleNamespace(resnets=[nn.Identity()]) for _ in channels]
+        self.decoder = SimpleNamespace(up_blocks=blocks)
 
-    def __init__(self):
-        self.model = nn.Module()
-        self.model.head = nn.Linear(1, 1, bias=False)
-        self.model.film = nn.ModuleList([nn.Linear(1, 1, bias=False)])
-        for p in self.model.parameters():
-            nn.init.constant_(p, 0.2)
-
-    def teacher(self, seed):
-        return torch.full((1, 1), (seed % 53) / 100)
-
-    def mid_loss(self, frame, seed, cap, target):
-        return (self.model.film[0](target) - 0.5).square().mean()
-
-    def replay(self, frame, seed, cap):
-        return (self.model.head(self.model.film[0](self.teacher(seed) + cap / 1e5)),)
-
-    def generate(self, seed, cap, decide, capture=False):
-        return self.replay(None, seed, cap), dict(calls=13), dict(horizon=self.horizon)
+    def decode(self, x):
+        y = x[:, :3] * 0.05
+        for width, block in zip(self.channels, self.decoder.up_blocks, strict=True):
+            values = y.mean(1, keepdim=True).expand(-1, width, -1, -1)
+            y = y + 0.2 * block.resnets[-1](values)[:, :3]
+        return SimpleNamespace(sample=y)
 
 
-class _Metric(nn.Module):
-    def forward(self, x, y):
-        return (x - y).abs()
+class UNet(nn.Module):
+    def __init__(self, width):
+        super().__init__()
+        self.config = SimpleNamespace(block_out_channels=(width, width, width))
+        self.mid_block = nn.Identity()
+        self.up_blocks = nn.ModuleList([nn.Identity(), nn.Identity()])
+
+    def forward(self, state, t):
+        return SimpleNamespace(sample=self.up_blocks[0](self.mid_block(state)) * 0.1)
 
 
-def _trace(engine, seed, net, metric):
-    return [
-        (
-            [
-                dict(pos=p, calls=p, control=[v] * 38, encodes=1, size=cap, lpips=v, semantic=0.0)
-                for p, v in ((76, 1.0), (84, 0.0), (100, 0.1))
-            ],
-            cap,
-        )
-        for cap in CAPS
-    ]
+class Transformer(nn.Module):
+    """Use the LFM token width and both FiLM sites without pretrained weights."""
+
+    def forward(self, state, embedding, modulation):
+        x = state.flatten(2).transpose(1, 2).unsqueeze(-1)
+        if modulation is not None:
+            layers, controls = modulation
+            for layer in layers:
+                x = layer(x, controls)
+        return x.squeeze(-1).transpose(1, 2).reshape_as(state) * embedding[:, 0] * 0.1
 
 
-def _inputs(stack, root):
-    stack.enter_context(pytest.MonkeyPatch.context()).setitem(
-        sys.modules, "lpips", NS(LPIPS=lambda net: _Metric())
+def diffusion_source(name):
+    pixel = name.endswith("-ddim")
+    kl = name == "church-ldm"
+    kind = ddim.PixelBackbone if pixel else ldm.LatentBackbone
+    if name in ("church-ldm", "ffhq-ldm", "bedroom-ldm"):
+        kind = compvis.CompVis
+    source = object.__new__(kind)
+    source.kl = kl
+    source.scale = 0.5 if kl else 1.0
+    width = 4 if kl else 3
+    source.net = UNet(width)
+    source.dtype = torch.float32
+    source.device = torch.device("cpu")
+    source.alpha = torch.linspace(0.999, 0.4, 1000)
+    source.scheduler = SimpleNamespace(
+        init_noise_sigma=1.0, final_alpha_cumprod=torch.tensor(1.0)
     )
-    stack.enter_context(patch.object(train, "CALIBRATION", range(14700000, 14700004)))
-    stack.enter_context(patch.object(train, "TRAIN", range(14900000, 14900004)))
-    stack.enter_context(patch.object(train, "observe", _trace))
+    source.initial = lambda seed: torch.full((1, width, 16, 16), 0.2)
+    if not pixel:
+        source.decoder = Decoder((512, 512, 256, 128) if kl else (512, 256, 128))
+    return source
 
-    def features(path, count, net, device):
-        return torch.randn(24, 2048, generator=torch.Generator().manual_seed(count))
 
-    for mod in train, evaluate:
-        stack.enter_context(
-            patch.object(mod, "encoder", lambda device: lambda x: (x.repeat(1, 2048),))
-        )
-        stack.enter_context(patch.object(mod, "real_features", features))
-        stack.enter_context(
-            patch.object(
-                mod, "encode", lambda x, cap, **kw: NS(decoded=x, packet=b"rgb", attempts=1)
-            )
-        )
-    return NS(
-        identity="1" * 64,
-        model="ddim",
-        dataset="celeba",
-        steps=100,
-        router=root / "router",
-        initial=root / "initial",
-        real=root,
-        resume=False,
-        output=root / "train",
-        checkpoint=root / "train",
-        reference=root,
-        count=8,
+@pytest.fixture
+def build(monkeypatch):
+    pixel = diffusion_source("celeba-ddim")
+    monkeypatch.setattr(ddim, "PixelBackbone", lambda *args: pixel)
+    old = ldm.native_for
+    monkeypatch.setattr(
+        ldm,
+        "native_for",
+        lambda root, n, device: old(root, n, device)
+        if root.name.endswith("-dit")
+        else diffusion_source(root.name),
     )
+    monkeypatch.setattr(flow, "_load", lambda root: (Transformer(), Decoder((8, 8, 8, 8))))
+
+    def create(name, state=None, **kwargs):
+        return grids.engines(name.split("-")[-1], name, "cpu", state, **kwargs)
+
+    return create
 
 
-class IsolationTest(unittest.TestCase):
-    def test_experiment_seeds(self):
-        seen = set(range(evaluate.START, evaluate.START + 2048))
-        for dataset, model in PUBLIC:
-            for steps in STEPS:
-                group = dataset, model, steps
-                teachers = teacher_seeds(*group)
-                self.assertTrue(seen.isdisjoint(teachers))
-                seen.update(teachers)
-                for base, stage, length in (
-                    (initialize.SEEDS, "initialize-trajectories", 64),
-                    (train.CALIBRATION, "calibration", 768),
-                    (train.TRAIN, "tails", 512),
-                ):
-                    batch = train.stage_seeds(base, stage_seed(*group, stage), *group)
-                    self.assertEqual(len(batch), length)
-                    self.assertTrue(seen.isdisjoint(batch))
-                    seen.update(batch)
-
-    def test_discard_and_retry_whole_seed_on_gpu_contention(self):
-        device = torch.device("cuda:2")
-        with ExitStack() as stack:
-            stack.enter_context(
-                patch.dict(evaluate.os.environ, {"CUDA_VISIBLE_DEVICES": "0,1,2,3"})
-            )
-            stack.enter_context(patch.object(evaluate.os, "getpid", return_value=10))
-            both, own = "10\n22\n", "10\n"
-            query = stack.enter_context(
-                patch.object(
-                    evaluate.subprocess,
-                    "check_output",
-                    side_effect=[both, own, both, own, own, "22\n"],
-                )
-            )
-            pause = stack.enter_context(patch.object(evaluate, "sleep"))
-            run = stack.enter_context(
-                patch.object(evaluate, "measure", side_effect=[({}, "busy"), ({}, "clean")])
-            )
-            times, sample = evaluate._isolated_measure(None, None, None, 7, device)
-            self.assertEqual((times["discarded"], sample), (1, "clean"))
-            self.assertEqual(run.call_count, 2)
-            self.assertEqual(pause.call_count, 2)
-            self.assertEqual(query.call_args.args[0][2], "2")
-            with self.assertRaisesRegex(RuntimeError, "Cannot verify"):
-                evaluate._other_processes(device)
+def test_refuse_foreign_weights_before_loading_backbone():
+    state = dict(family="ddim", dataset="celeba")
+    for model, name in (
+        ("ddim", "church-ddim"),
+        ("ddim", "ffhq-ddim"),
+        ("ldm", "celeba-ldm"),
+        ("dit", "celeba-ddim"),
+    ):
+        with pytest.raises(ValueError):
+            grids.engines(model, name, "cpu", state)
 
 
-class ResumeTest(unittest.TestCase):
-    def setUp(self):
-        stack = ExitStack()
-        self.addCleanup(stack.close)
-        stack.callback(torch.set_num_threads, torch.get_num_threads())
-        torch.set_num_threads(1)
-        self.root = Path(stack.enter_context(TemporaryDirectory()))
-        self.args = _inputs(stack, self.root)
-        self.args.initial.write_bytes(b"start")
-        self.args.router.write_bytes(b"policy")
-        self.device = torch.device("cpu")
-
-    def test_joint_restart(self):
-        args = self.args
-        with patch.object(train, "update", side_effect=InterruptedError):
-            with self.assertRaises(InterruptedError):
-                train.train(_Engine(), args, self.device, 1, 0)
-        self.assertFalse((args.output / "config.json").exists())
-        self.assertEqual(len(list((args.output / "tails").glob("*.pt"))), 4)
-        args.resume = True
-        with patch.object(train, "observe", side_effect=AssertionError), patch.object(
-            train, "capture", side_effect=AssertionError
-        ):
-            train.train(_Engine(), args, self.device, 1, 0)
-        saved = torch.load(args.output / "joint.pt", weights_only=True)
-        self.assertTrue(all(torch.isfinite(t).all() for t in saved.values()))
-        self.assertFalse(torch.equal(saved["head.weight"], _Engine().model.head.weight))
-        train.train(_Engine(), args, self.device, 1, 0)
-        args.identity = "2" * 64
-        with self.assertRaisesRegex(ValueError, "identity"):
-            train.train(_Engine(), args, self.device, 1, 0)
-
-    def test_swapped_record(self):
-        path = self.root / "one.pt"
-        train.save_record(path, {"seed": 1}, torch.ones(1))
-        with self.assertRaisesRegex(ValueError, "identity"):
-            train.load_record(path, {"seed": 2})
-        path.write_bytes(b"wrong content")
-        with self.assertRaisesRegex(ValueError, "checksum"):
-            train.load_record(path, {"seed": 1})
-
-    def test_evaluation_restart(self):
-        args = self.args
-        args.checkpoint.mkdir()
-        (args.checkpoint / "config.json").write_text(json.dumps({"identity": args.identity}))
-        args.output = self.root / "evaluation.json"
-        measure = evaluate.measure
-
-        def interrupt(engine, decide, net, seed, device):
-            if seed == evaluate.START + 3:
-                raise InterruptedError
-            return measure(engine, decide, net, seed, device)
-
-        with patch.object(evaluate, "measure", interrupt), self.assertRaises(InterruptedError):
-            evaluate.evaluate(_Engine(), None, args, self.device, 1, 0)
-        self.assertFalse(args.output.exists())
-        args.resume = True
-        with patch.object(evaluate, "measure", wraps=measure) as measured:
-            evaluate.evaluate(_Engine(), None, args, self.device, 1, 0)
-            self.assertEqual(measured.call_count, 1 + args.count - 3)
-        results = json.loads(args.output.read_text())
-        self.assertEqual(len(results["rates"]), 5)
-        for rate in results["rates"]:
-            self.assertEqual(rate["paired"]["n"], args.count)
-            self.assertEqual(rate["arms"]["full"]["calls"], args.steps)
-        self.assertEqual(len(list(args.output.with_suffix(".samples").glob("*.pt"))), args.count)
+@pytest.mark.parametrize("name", [f"{dataset}-{model}" for dataset, model in PUBLIC])
+def test_single_policy_and_restore(build, name):
+    views = build(name)
+    assert tuple(views) == GRIDS
+    base = views[100]
+    for n, view in views.items():
+        assert view.native.net is base.native.net
+        assert view.model is base.model
+        assert all(
+            a is b
+            for a, b in zip(view.policy.parameters(), base.policy.parameters(), strict=True)
+        )
+        if name.endswith("-dit"):
+            assert view.native.embeddings.shape == (n, 256)
+            assert float(view.policy.grid_info[0, 1]) == pytest.approx(math.log(0.5 / n) / 5)
+        assert view.policy.grid_info.shape == (n, 3)
+        assert torch.isfinite(view.policy.grid_info).all()
+        assert torch.isfinite(view.policy.spans).all()
+        assert view.policy.grid_times.tolist() == list(view.native.times)
+        if view.policy.latent:
+            assert view.native.decoder is base.native.decoder
+    with torch.no_grad():
+        base.model.head.adjust.weight.add_(0.1)
+        base.policy.router.geometry.weight.add_(0.2)
+    state = dict(policy=base.policy.state_dict(), model=base.model.state_dict())
+    assert {"grid_times", "spans", "grid_info"}.isdisjoint(state["policy"])
+    assert all(not k.startswith(("net.", "decoder.")) for k in state["model"])
+    for n in set(TEST) - set(GRIDS):
+        with pytest.raises(ValueError):
+            build(name, state, grids=(n,))
+    restored = build(name, state, grids=(125, 275, 375, 500), testing=True)
+    assert restored[125].model is restored[500].model
+    torch.testing.assert_close(restored[500].policy.state_dict(), state["policy"])
+    torch.testing.assert_close(restored[500].model.state_dict(), state["model"])
+    with pytest.raises(ValueError):
+        base.policy.check_grid(restored[500].native)
 
 
-if __name__ == "__main__":
-    unittest.main()
+@pytest.mark.parametrize(
+    "name", ["celeba-ddim", "celeba-ldm", "church-ldm", "ffhq-ldm", "bedroom-dit"]
+)
+def test_sample_replay_and_gradients(build, name):
+    view = build(name, grids=(150,))[150]
+    native, model = view.native, view.model
+    x = native.initial(42)
+    policy = view.policy
+    policy.router.requires_grad_(True)
+    clean = torch.full_like(x, 2.5)
+    step = policy.step(clean, 0.5, 2281)
+    assert step["control"].shape == (1, 41)
+    torch.testing.assert_close(step["control"][0, -3:], native.grid_info[74])
+    torch.testing.assert_close(step["control"][:, 29], step["stop_logit"])
+    if policy.latent:
+        torch.testing.assert_close(policy.hop_adjust(clean, clean, 0.5, 2281, 4), clean)
+    step["route_logits"].sum().backward()
+    for layer in (policy.router.geometry, policy.router.spans):
+        assert layer.weight.grad.abs().sum() > 0
+    policy.requires_grad_(False)
+    for bad in (2047, 16385, 2345.0):
+        with pytest.raises(ValueError):
+            view.generate(42, bad, lambda *_: True)
+    for cap in (2048, 2281, 16384):
+        (image,), stats, frame = view.generate(42, cap, lambda *_: True, capture=True)
+        assert 102 <= stats["pos"] < 150 and stats["calls"] <= stats["pos"]
+        assert image.shape[1] == 3
+        (replayed,) = view.replay(frame, 42, cap)
+        torch.testing.assert_close(replayed, image)
+        model.zero_grad(set_to_none=True)
+        replayed.mean().backward()
+        for tap in model.film:
+            assert tap.layers[0].in_features == 7
+            assert tap.layers[-1].bias.grad.abs().sum() > 0
+        assert model.head.blocks[-1].expand.bias.grad.abs().sum() > 0
+        if policy.latent:
+            assert all(not b.resnets[-1]._forward_hooks for b in native.decoder.decoder.up_blocks)
+        if not name.endswith("-dit"):
+            assert not native.net.mid_block._forward_hooks
+            assert not native.net.up_blocks[0]._forward_hooks

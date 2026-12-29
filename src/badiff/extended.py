@@ -8,14 +8,14 @@
 import torch
 from torch import nn
 from . import flow
-from .common import Residual, timesteps
+from .common import timesteps
 from .ldm import VQHead
 from .router import NativeTrajectoryModel, _zero
 
 
 class FourChannelPolicy(NativeTrajectoryModel):
-    def __init__(self, steps):
-        super().__init__(steps)
+    def _init_layers(self):
+        super()._init_layers()
         a = self.adapter
         a.denoiser.stem = nn.Conv2d(4, 16, 3, padding=1)
         a.denoiser.readout = _zero(nn.Conv2d(16, 4, 3, padding=1))
@@ -26,7 +26,6 @@ class FourChannelPolicy(NativeTrajectoryModel):
         # Eight texture statistics per native channel plus five context values.
         self.stop[0] = nn.Linear(37, 32)
         self.router.residual[0] = nn.Linear(37, 32)
-        self.requires_grad_(False)
 
 
 class Extended:
@@ -37,10 +36,7 @@ class Extended:
         flow.setup(self, root)
 
     def joint(self, raw_step):
-        head = VQHead()
-        head.blocks = nn.ModuleList(
-            Residual(c) for c in reversed(self.decoder.config.block_out_channels)
-        )
+        head = VQHead(reversed(self.decoder.config.block_out_channels))
         return flow.FlowJoint(head, raw_step)
 
     def initial(self, seed):

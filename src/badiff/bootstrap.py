@@ -9,9 +9,7 @@ All targets come from the selected backbone, its own seeds and actual JPEG XL
 packets. The dense endpoints are reused by subsequent on-policy training.
 """
 
-import json
 import math
-from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -19,11 +17,10 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from .codec import _run, encode, png
-from .common import digest
-from .probe import codec_sample
+from .codec import _run, png
 from .router import SIZE, _rate_features
 
+# Anchor probes estimate an affine slope. The training budgets are sampled separately.
 CAPS = (10240, 15360)
 ANCHORS = (0.30, 0.45, 0.55, 0.65, 0.73, 0.80, 0.86, 0.91, 0.96, 1.0)
 
@@ -89,73 +86,12 @@ def _trajectory(native, seed, cap=None, route=None):
         index = nxt
 
 
-@torch.no_grad()
-def teacher(native, seed):
-    """Return a full endpoint and two decoded budget teachers, all CHW on CPU."""
-    clean, _ = _trajectory(native, seed)
-    raw = _decode(native, clean)
-    return dict(
-        full_native=clean[0].to("cpu", torch.float16),
-        full_rgb=_bytes(raw),
-        budgets={cap: _bytes(encode(raw, cap).decoded) for cap in CAPS},
-    )
-
-
 def _fixed_bytes(pixels):
     with TemporaryDirectory() as tmp:
         source, packet = Path(tmp) / "raw.png", Path(tmp) / "raw.jxl"
         source.write_bytes(png(pixels))
         _run("cjxl", source, packet, "-d", "1", "-e", "5")
         return packet.stat().st_size
-
-
-@torch.no_grad()
-def _collect_seed(native, seed, device):
-    """Measure fixed-distance bytes and visual bytes on the same clean estimates."""
-    pair = teacher(native, seed)
-    samples, lengths = [], []
-    for cap in CAPS:
-        _, captures = _trajectory(native, seed, cap)
-        if len(captures) != len(ANCHORS) or captures[-1][0] != 1.0:
-            raise ValueError("Incomplete sparse trajectory")
-        for progress, clean in captures:
-            raw = _bytes(_decode(native, clean[None].to(device, torch.float32)))
-            pixels = raw.permute(1, 2, 0).numpy()
-            rgb = _rgb([raw], device)
-            smooth = F.avg_pool2d(F.pad(rgb, (2, 2, 2, 2), mode="replicate"), 5, 1)
-            blurred = _bytes(smooth).permute(1, 2, 0).numpy()
-            visual = codec_sample(None, pixels, seed, cap)[0]["visual_bytes"]
-            reduced = codec_sample(None, blurred, seed, cap)[0]["visual_bytes"]
-            lengths.append((_fixed_bytes(pixels), visual, reduced))
-            samples.append((seed, cap, progress, clean, raw))
-    return pair, samples, lengths
-
-
-def _collect(native, seeds, device, stage, cache):
-    """Resume verified seeds within this run and memory-map their sparse observations."""
-    cache.mkdir(parents=True, exist_ok=True)
-    teachers, samples, lengths = {}, [], []
-    for seed in seeds:
-        path = cache / f"{seed}.pt"
-        record = path.with_suffix(".json")
-        key = dict(stage=stage, seed=seed, steps=native.horizon, latent=hasattr(native, "epsilon"))
-        if not record.exists():
-            tmp = path.with_suffix(".partial")
-            torch.save(_collect_seed(native, seed, device), tmp)
-            tmp.replace(path)
-            tmp.write_text(json.dumps(dict(**key, sha256=digest(path))))
-            tmp.replace(record)
-        if json.loads(record.read_text()) != dict(**key, sha256=digest(path)):
-            raise ValueError(f"Wrong run or modified teacher shard at {path}")
-        pair, rows, sizes = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-        teachers[seed] = pair
-        samples.extend(rows)
-        lengths.extend(sizes)
-        print(f"Verified controller teacher and JPEG XL probes for seed {seed}", flush=True)
-    lengths = torch.tensor(lengths, dtype=torch.float32, device=device)
-    if not (lengths > 0).all():
-        raise ValueError("Empty training packet")
-    return teachers, samples, lengths
 
 
 def _step(optimizer, loss):
@@ -264,112 +200,3 @@ def _batches(teachers, samples, updates, device, seed):
         yield indices, seeds, full.new_tensor(caps), full.new_tensor(
             progress
         ), clean, raw, full, capped
-
-
-def _fit_prior(prior, teachers, samples, lengths, metric, updates, seed):
-    # Only the RGB path of the observation prior participates in the controller.
-    prior.requires_grad_(True)
-    for module in (prior.rate, prior.native_adapter, prior.head):
-        module.requires_grad_(False)
-    params = [p for p in prior.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(params, lr=0.0015, weight_decay=1e-4)
-    for ids, _, caps, p, _, raw, full, capped in _batches(
-        teachers, samples, updates, lengths.device, seed
-    ):
-        x = _rgb(raw, lengths.device)
-        out, base = prior(x, p, caps * (8 / SIZE**2))
-        lp = 0.65 * metric(out, full).mean() + 0.35 * metric(out, capped).mean()
-        structure = F.l1_loss(F.avg_pool2d(out, 4), F.avg_pool2d(full, 4)) + 0.4 * F.l1_loss(
-            out, capped
-        )
-        change = prior.rate(_rate_features(out, True)).flatten() - base
-        excess = F.relu((lengths[ids, 1] / caps).log() + change)
-        budget = 1.5 * torch.tanh(excess / 1.5).mean()
-        _step(opt, 1.1 * lp + 1.4 * structure + 0.3 * _edges(out, full, capped) + 0.48 * budget)
-    prior.requires_grad_(False)
-
-
-def _distill(native, adapter, net, teachers, samples, updates, device, seed):
-    def embed(x):
-        return net((x + 1) * 0.5)[0].flatten(1)
-
-    targets = {}
-    with torch.no_grad():
-        seeds = list(teachers)
-        goals = torch.stack([teachers[s]["full_native"] for s in seeds]).float()
-        center = goals.mean((2, 3), keepdim=True).mean(0, keepdim=True)
-        second = goals.square().mean((2, 3), keepdim=True).mean(0, keepdim=True)
-        adapter.center.copy_(center)
-        adapter.scale.copy_((second - center.square()).clamp_min(0.01).sqrt())
-        for i in range(0, len(seeds), 8):
-            keys = seeds[i : i + 8]
-            targets.update(zip(keys, embed(_rgb([teachers[s]["full_rgb"] for s in keys], device))))
-
-    adapter.requires_grad_(True)
-    adapter.delivery.requires_grad_(False)
-    adapter.hop_conditioner.requires_grad_(False)
-    params = [p for p in adapter.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(params, lr=0.00055, weight_decay=1e-4)
-    for j, batch in enumerate(_batches(teachers, samples, updates, device, seed)):
-        _, seeds, caps, progress, clean, _, full, capped = batch
-        x = torch.stack(clean).to(full)
-        goal = torch.stack([teachers[s]["full_native"] for s in seeds]).to(full)
-        predicted = adapter.predict(x, progress, caps)
-        out = adapter.output(_decode(native, predicted), progress, caps)
-        delta = (predicted - goal) / adapter.scale
-        native_loss = F.smooth_l1_loss(delta, torch.zeros_like(goal), beta=0.15)
-        rgb = 0.7 * F.l1_loss(out, full) + 0.3 * F.l1_loss(out, capped)
-        texture = F.l1_loss(detail_norm(out), 0.65 * detail_norm(full) + 0.35 * detail_norm(capped))
-        log_bpp = adapter.delivery.rate(_rate_features(out, True)).flatten()
-        excess = log_bpp - (caps * (8 / SIZE**2)).log()
-        rate = F.softplus(6 * excess).mean() / 6
-        loss = (
-            0.65 * native_loss
-            + rgb
-            + 0.65 * _edges(out, full, capped)
-            + 1.2 * texture
-            + 0.22 * rate
-        )
-        if j % 3 == 0:
-            target = torch.stack([targets[s] for s in seeds])
-            loss = loss + 1.75 * (1 - F.cosine_similarity(embed(out), target, dim=1)).mean()
-        _step(opt, loss)
-        if (j + 1) % 128 == 0 or j + 1 == updates:
-            print("distillation", j + 1, "/", updates, "loss", float(loss.detach()), flush=True)
-
-
-def bootstrap(native, model, net, device, *, seeds, seed, updates=1920, metric=None, cache=None):
-    """Fit an untrained controller in place. Return reusable dense and capped teachers."""
-    seeds = tuple(int(value) for value in seeds)
-    if not seeds or len(set(seeds)) != len(seeds) or updates < 1:
-        raise ValueError("Expected distinct seeds and a positive update count")
-    model.check_grid(native)
-    torch.manual_seed(seed)
-    if metric is None:
-        import lpips
-
-        metric = lpips.LPIPS(net="squeeze")
-    metric.to(device).eval().requires_grad_(False)
-    net.to(device).eval().requires_grad_(False)
-    model.to(device).train().requires_grad_(False)
-    with TemporaryDirectory() if cache is None else nullcontext(cache) as directory:
-        teachers, samples, lengths = _collect(native, seeds, device, seed, Path(directory))
-        _fit_rates(model, samples, lengths, updates)
-        _fit_router(native, model, teachers, metric)
-        _fit_prior(
-            model.adapter.delivery, teachers, samples, lengths, metric, min(900, updates), seed
-        )
-        _distill(native, model.adapter, net, teachers, samples, updates, device, seed + 1)
-        # Detach dense targets from the sparse file mappings before cleanup.
-        teachers = {
-            key: dict(
-                full_rgb=pair["full_rgb"].clone(),
-                full_native=pair["full_native"].clone(),
-                budgets={c: pair["budgets"][c].clone() for c in CAPS},
-            )
-            for key, pair in teachers.items()
-        }
-        del samples
-    model.eval().requires_grad_(False)
-    model.zero_grad(set_to_none=True)
-    return teachers

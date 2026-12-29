@@ -9,8 +9,8 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 from torch.nn import functional as F
-from .common import HOPS, timesteps, Residual
-from .ldm import LatentBackbone, VQHead
+from .common import timesteps
+from .ldm import LatentBackbone, VQHead, transitions
 from .router import Joint
 
 
@@ -221,20 +221,13 @@ class CompVis(LatentBackbone):
         )
         self.scheduler.set_timesteps(steps, device=device)
         self.times = self.scheduler.timesteps.tolist()
-        assert tuple(self.times) == timesteps(steps, True)
+        if tuple(self.times) != timesteps(steps, True):
+            raise ValueError("Unexpected CompVis sampling grid")
         torch.testing.assert_close(
             self.scheduler.alphas_cumprod, state["alphas_cumprod"], rtol=2e-5, atol=1e-6
         )
         self.alpha = self.scheduler.alphas_cumprod.to(device)
-        a = self.alpha[self.times]
-        self.transitions = {}
-        for hop in HOPS:
-            now, nxt = a[:-hop], a[hop:]
-            self.transitions[hop] = (
-                nxt.sqrt() - ((1 - nxt) * now / (1 - now)).sqrt(),
-                nxt.sqrt(),
-                (1 - nxt).sqrt(),
-            )
+        self.transitions = transitions(self.alpha, self.times)
 
     def initial(self, seed):
         if not self.kl:
@@ -253,7 +246,5 @@ class CompVis(LatentBackbone):
         return self.decoder.decode(latent.float() / self.scale).sample.clamp(-1, 1)
 
     def joint(self, raw_step):
-        head = VQHead()
-        if self.kl:
-            head.blocks = nn.ModuleList(Residual(c) for c in (512, 512, 256, 128))
+        head = VQHead((512, 512, 256, 128)) if self.kl else VQHead()
         return Joint(self, head, raw_step)

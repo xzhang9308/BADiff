@@ -3,7 +3,7 @@
 # Non-Commercial Use Only.
 # See LICENSE for details.
 
-"""Frozen pixel and VQ trajectory policies, and the two trainable U-Net taps.
+"""Shared trajectory policies and schedule-conditioned denoiser taps.
 
 Module names follow the router and joint checkpoints. The pixel policy's RGB
 estimate is an internal observation. Only the separate output head emits an
@@ -246,7 +246,9 @@ class HopRouter(nn.Module):
     def __init__(self):
         super().__init__()
         self.prior = BudgetRouter()
-        self.residual = nn.Sequential(nn.Linear(29, 32), nn.SiLU(), _zero(nn.Linear(32, len(HOPS))))
+        self.residual = nn.Sequential(
+            nn.Linear(29, 32), nn.SiLU(), _zero(nn.Linear(32, len(HOPS)))
+        )
         self.register_buffer("log_hops", torch.log2(torch.tensor(HOPS, dtype=torch.float32)))
 
     def forward(self, inputs, progress, cap, contrast):
@@ -258,23 +260,37 @@ class HopRouter(nn.Module):
 
 
 class TrajectoryModel(nn.Module):
-    """DDIM controller trained and deployed on one native sampling grid."""
+    """A grid-specific view of the shared controller and trajectory adapter."""
 
     latent = False
 
-    def __init__(self, steps):
+    def __init__(self, native, first=None):
         super().__init__()
-        self.horizon = steps
-        # A different grid length must fail strict checkpoint loading even if
-        # the learned layers happen to have identical shapes.
-        self.register_buffer("grid_times", torch.tensor(timesteps(steps, self.latent)))
+        self.horizon = native.horizon
+        self.register_buffer("grid_times", torch.tensor(native.times), persistent=False)
+        self.register_buffer("grid_info", native.grid_info, persistent=False)
+        self.register_buffer("spans", native.spans, persistent=False)
+        if first is not None:
+            if type(first) is not type(self):
+                raise ValueError("Incompatible shared controller")
+            self.adapter, self.rate = first.adapter, first.rate
+            self.router, self.stop = first.router, first.stop
+            return
+        self._init_layers()
+        self.router.geometry = nn.Linear(3, len(HOPS), bias=False)
+        self.router.spans = nn.Linear(1, 1, bias=False)
+        self.adapter.jump_scale = nn.Linear(4, 1, bias=False)
+        for layer in (self.router.geometry, self.router.spans, self.adapter.jump_scale):
+            nn.init.zeros_(layer.weight)
+        self.requires_grad_(False)
+
+    def _init_layers(self):
         self.adapter = DistillAdapter()
         self.rate = RateEstimator()
         self.router = HopRouter()
         self.stop = nn.Sequential(nn.Linear(29, 32), nn.SiLU(), nn.Linear(32, 1))
         nn.init.zeros_(self.stop[-1].weight)
         nn.init.constant_(self.stop[-1].bias, -3.0)
-        self.requires_grad_(False)
 
     def check_grid(self, native):
         expected = timesteps(self.horizon, self.latent)
@@ -303,41 +319,60 @@ class TrajectoryModel(nn.Module):
         thumbnail = F.adaptive_avg_pool2d(observation, (8, 8))
         earlier = thumbnail if previous is None else previous.to(thumbnail)
         if earlier.shape != thumbnail.shape:
-            raise ValueError("Expected one previous 3×8×8 thumbnail per sample")
+            raise ValueError("Expected a matching previous 8×8 thumbnail per sample")
         motion = (thumbnail - earlier).abs().mean((1, 2, 3))
         history = _scalar(x, calls) / self.horizon
         context = torch.stack(
-            (p, history, (budget - 12800) / 2560, (log_bytes - budget.log()).clamp(-4, 4), motion),
+            (
+                p,
+                history,
+                (budget - 12800) / 2560,
+                (log_bytes - budget.log()).clamp(-4, 4),
+                motion,
+            ),
             1,
         )
         inputs = torch.cat((texture.clamp(-6, 6), context), dim=1)
         contrast = observation.std((2, 3), unbiased=False).mean(1)
         logit = self.stop(inputs)
+        i = round(progress * self.horizon) - 1
+        info = self.grid_info[i]
         result = dict(
             corrected=corrected,
             thumbnail=thumbnail,
             log_bytes=log_bytes,
             stop_logit=logit.flatten(),
-            control=features(inputs, logit),
-            route_logits=self.router(inputs, p, budget, contrast),
+            control=torch.cat((features(inputs, logit), info.expand(len(clean), -1)), 1),
+            route_logits=(
+                self.router(inputs, p, budget, contrast)
+                + self.router.geometry(info)
+                + self.router.spans(self.spans[i, :, None]).flatten()
+            ),
         )
         if not self.latent:
             result["image"] = observation
         return result
 
-    def hop_adjust(self, clean, corrected, progress, cap, hop):
+    def _adjust(self, clean, corrected, progress, cap, hop):
         x = corrected.float()
         delta = self.adapter.hop_conditioner(x, x - clean.float(), progress, cap, hop)
         return (x + 0.35 * delta).clamp(-1, 1)
 
+    def hop_adjust(self, clean, corrected, progress, cap, hop):
+        x = self._adjust(clean, corrected, progress, cap, hop)
+        i = round(progress * self.horizon) - 1
+        cond = torch.cat((self.grid_info[i], self.spans[i, HOPS.index(hop)].reshape(1)))
+        x = x + 0.25 * self.adapter.jump_scale(cond).tanh() * (x - clean.float())
+        return x if self.latent else x.clamp(-1, 1)
+
 
 class NativeTrajectoryModel(TrajectoryModel):
-    """VQ controller. Routing uses standardized latent coordinates without decoding."""
+    """Route in standardized latent coordinates without decoding."""
 
     latent = True
 
-    def __init__(self, steps):
-        super().__init__(steps)
+    def _init_layers(self):
+        super()._init_layers()
         self.rate.native_regressor = deepcopy(self.adapter.delivery.rate)
 
     def _observe(self, corrected, progress, cap):
@@ -345,7 +380,7 @@ class NativeTrajectoryModel(TrajectoryModel):
         log_bpp = self.rate.native_regressor(_rate_features(corrected.float(), False)).flatten()
         return corrected, unit, self.rate.features(unit), log_bpp + math.log(SIZE**2 / 8)
 
-    def hop_adjust(self, clean, corrected, progress, cap, hop):
+    def _adjust(self, clean, corrected, progress, cap, hop):
         x = corrected.float()
         scale = self.adapter.scale.clamp_min(1e-6)
         unit = ((x - self.adapter.center) / scale).clamp(-6, 6)
@@ -357,7 +392,9 @@ class NativeTrajectoryModel(TrajectoryModel):
 class Modulation(nn.Module):
     def __init__(self, channels):
         super().__init__()
-        self.layers = nn.Sequential(nn.Linear(4, 48), nn.SiLU(), _zero(nn.Linear(48, 2 * channels)))
+        self.layers = nn.Sequential(
+            nn.Linear(4, 48), nn.SiLU(), _zero(nn.Linear(48, 2 * channels))
+        )
 
     def forward(self, value, condition):
         with torch.autocast("cuda", enabled=False):
@@ -369,6 +406,21 @@ class Modulation(nn.Module):
             )
 
 
+def modulations(channels):
+    """Initialize both taps, then extend their conditioning to include grid geometry."""
+    taps = nn.ModuleList(Modulation(c) for c in channels)
+    for tap in taps:
+        tap.layers[0] = nn.Linear(7, 48)
+    return taps
+
+
+def condition(native, state, index, cap, stage):
+    budget = (cap - 12800) / 2560
+    t = (index + 1) / native.horizon
+    base = state.new_tensor([budget, t, stage, budget * stage], dtype=torch.float32)
+    return torch.cat((base, native.grid_info[index]))
+
+
 class Joint(nn.Module):
     """Trainable FiLM and output layers. The frozen U-Net stays outside the state dict."""
 
@@ -377,12 +429,10 @@ class Joint(nn.Module):
         self.head = head
         self.raw_step = raw_step
         channels = native.net.config.block_out_channels
-        self.film = nn.ModuleList([Modulation(channels[-1]), Modulation(channels[1])])
+        self.film = modulations((channels[-1], channels[1]))
 
     def predict(self, native, state, index, seed, cap, stage):
-        budget = (cap - 12800) / 2560
-        t = (index + 1) / native.horizon
-        condition = state.new_tensor([budget, t, stage, budget * stage], dtype=torch.float32)
+        controls = condition(native, state, index, cap, stage)
         handles = []
         try:
             for layer, film in zip(
@@ -390,7 +440,7 @@ class Joint(nn.Module):
             ):
 
                 def modify(module, inputs, output, adapter=film):
-                    return adapter(output, condition)
+                    return adapter(output, controls)
 
                 handles.append(layer.register_forward_hook(modify))
             return self.raw_step(native, state, index, seed)

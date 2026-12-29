@@ -13,13 +13,23 @@ from torch import nn
 
 from .common import (
     HOPS,
-    SEED,
     Residual,
     Sampler,
     history_scale,
     timesteps,
 )
-from .router import Joint, NativeTrajectoryModel
+from .router import NativeTrajectoryModel
+
+
+def transitions(alpha, times):
+    """Precompute latent DDIM jump coefficients at the actual grid times."""
+    selected = alpha[list(times)]
+    result = {}
+    for hop in HOPS:
+        current, following = selected[:-hop], selected[hop:]
+        factor = following.sqrt() - ((1 - following) * current / (1 - current)).sqrt()
+        result[hop] = (factor, following.sqrt(), (1 - following).sqrt())
+    return result
 
 
 class LatentBackbone:
@@ -79,16 +89,13 @@ class LatentBackbone:
 
         # Keep these coefficients in float32 for live jumps and tail replay.
         self.alpha = self.scheduler.alphas_cumprod.to(device)
-        a = self.alpha[self.times]
-        self.transitions = {}
-        for hop in HOPS:
-            current, following = a[:-hop], a[hop:]
-            factor = following.sqrt() - ((1 - following) * current / (1 - current)).sqrt()
-            self.transitions[hop] = (factor, following.sqrt(), (1 - following).sqrt())
+        self.transitions = transitions(self.alpha, self.times)
 
     def initial(self, seed):
         generator = torch.Generator(device="cpu").manual_seed(int(seed))
-        noise = torch.randn((1, 3, 64, 64), generator=generator, dtype=torch.float32, device="cpu")
+        noise = torch.randn(
+            (1, 3, 64, 64), generator=generator, dtype=torch.float32, device="cpu"
+        )
         return noise.to(self.device) * self.scheduler.init_noise_sigma
 
     def epsilon(self, state, t):
@@ -118,19 +125,24 @@ def raw_step(native, state, index, seed):
 
 
 class VQHead(nn.Module):
-    """Apply budget residuals inside the last ResNet of each VQ upsampling block."""
+    """Modulate each decoder residual by grid position and byte budget."""
 
-    def __init__(self):
+    def __init__(self, channels=(512, 256, 128)):
         super().__init__()
-        self.blocks = nn.ModuleList(Residual(c) for c in (512, 256, 128))
+        self.blocks = nn.ModuleList(Residual(c) for c in channels)
+        self.adjust = nn.Linear(3, len(self.blocks), bias=False)
+        nn.init.zeros_(self.adjust.weight)
 
     def forward(self, native, clean, cap, progress):
+        info = native.grid_info[round(progress * native.horizon) - 1]
+        scales = 1 + 0.25 * self.adjust(info).tanh()
         handles = []
         try:
-            for adapter, block in zip(self.blocks, native.decoder.decoder.up_blocks, strict=True):
+            blocks = native.decoder.decoder.up_blocks
+            for adapter, block, scale in zip(self.blocks, blocks, scales, strict=True):
 
-                def modify(module, inputs, output, residual=adapter):
-                    return residual(output, cap, progress)
+                def modify(module, inputs, output, layer=adapter, gain=scale):
+                    return output + gain * (layer(output, cap, progress) - output)
 
                 handles.append(block.resnets[-1].register_forward_hook(modify))
             return native.decode(clean)
@@ -178,37 +190,6 @@ class LDM(Sampler):
                 gain *= history_scale(profile, progress)
             value = value + gain * (clean.float() - prior_clean)
         return value
-
-
-@torch.inference_mode(False)
-def build(
-    backbone: Path,
-    router: Path,
-    initial: Path | None,
-    steps: int,
-    device: torch.device,
-    *,
-    seed=SEED,
-):
-    native = native_for(Path(backbone), steps, torch.device(device))
-    policy = policy_for(backbone)(steps)
-    weights = torch.load(router, map_location="cpu", weights_only=True)
-    policy.load_state_dict(weights)
-    policy.to(device).eval().requires_grad_(False)
-
-    # Only the FiLM layers carry over from initialization. The seeded residual
-    # blocks have zero output projections and start at the native VQ decode.
-    with torch.random.fork_rng(devices=[]):
-        torch.default_generator.manual_seed(seed)
-        model = (
-            native.joint(raw_step)
-            if hasattr(native, "joint")
-            else Joint(native, VQHead(), raw_step)
-        ).to(device)
-    if initial is not None:
-        weights = torch.load(initial, map_location="cpu", weights_only=True)
-        model.film.load_state_dict({k[5:]: v for k, v in weights.items() if k.startswith("film.")})
-    return LDM(native, policy, model.eval())
 
 
 def policy_for(root):

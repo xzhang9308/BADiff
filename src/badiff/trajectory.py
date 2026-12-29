@@ -3,13 +3,9 @@
 # Non-Commercial Use Only.
 # See LICENSE for details.
 
-"""Learn the clock, early exit, rate estimates and adapter on two successive policies."""
+"""Collect sparse route labels and train the controller against on-policy trajectories."""
 
 import math
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from time import perf_counter
 
 import numpy as np
 import torch
@@ -17,16 +13,11 @@ from PIL import Image
 from torch.nn import functional as F
 
 from . import ddim, ldm
-from .bootstrap import CAPS, detail_norm
+from .bootstrap import detail_norm
 from .common import HOPS, valid_hops
-from .metrics import encoder
-from .probe import codec_sample
 from .router import SIZE, _rate_features
-from .train import population_distance
 
 PROGRESS = (0.04, 0.28, 0.48, 0.66, 0.81, 0.94, 1.0)
-UPDATES = 768
-ROUND_SIZE = 48
 RATES = dict(adapter=0.00015, rate=0.0008, router=0.0014, stop=0.0014)
 
 
@@ -63,19 +54,6 @@ def _reference(net, files, device):
     _, sv, vh = torch.linalg.svd((vectors - center).double(), full_matrices=False)
     projection = (vh[:12].T * (math.sqrt(len(vectors) - 1) / sv[:12].clamp_min(1e-6))).float()
     return files, center.to(device), projection.to(device)
-
-
-def _noise_schedule(count, updates, seed):
-    """Disjoint halves, with 1,024 real images spread over 384 slots per round."""
-    slots = len(CAPS) * len(range(0, updates, 4))
-    if updates <= 0 or count % 2 or count < 2 * slots:
-        raise ValueError("Expected enough real images to fill every noise supervision slot")
-    order = np.random.default_rng(seed).permutation(count).reshape(2, -1)
-    rounds = tuple(np.array_split(row, slots) for row in order)
-    covered = np.concatenate([indices for batches in rounds for indices in batches])
-    if not np.array_equal(np.sort(covered), np.arange(count)):
-        raise ValueError("Noise supervision must cover every real training image exactly once")
-    return rounds
 
 
 def _observe_now(position, horizon, chosen, count):
@@ -144,21 +122,14 @@ def _visit(count, step, round_id, channel, seed):
 
 
 class _Trainer:
-    def __init__(self, model, native, controller, output, device, seed):
-        import lpips
-
+    def __init__(self, model, native, controller, device, net, metric):
         controller.check_grid(native)
         if model not in ("ddim", "ldm", "dit") or controller.latent != (model != "ddim"):
             raise ValueError("Expected a matching backbone and trajectory controller")
         self.latent = controller.latent
-        self.seed = seed
         self.raw_step = ldm.raw_step if self.latent else ddim.raw_step
         self.native, self.policy = native, controller.eval()
-        self.device, self.output = device, Path(output)
-        self.net = encoder(device)
-        self.metric = lpips.LPIPS(net="squeeze").to(device).eval().requires_grad_(False)
-        self.probes = 0
-        self.probe_seconds = 0.0
+        self.device, self.net, self.metric = device, net, metric
 
     def _readout(self, out, progress, cap):
         if not self.latent:
@@ -166,7 +137,7 @@ class _Trainer:
         return self.policy.adapter.output(self.native.decode(out["corrected"]), progress, cap)
 
     def _jump(self, index, hop, eps, clean, corrected, cap):
-        """Return the adapted jump, the stock DDIM prediction and its clean-image response."""
+        """Return the adapted jump, the full sampler prediction and its clean-image response."""
         native = self.native
         progress = (index + 1) / native.horizon
         adjusted = self.policy.hop_adjust(clean, corrected, progress, cap, hop)
@@ -195,29 +166,6 @@ class _Trainer:
                 state = result.prev_sample
             if n in hops:
                 yield n, state
-
-    def _measure(self, images, seed, cap, target, target_feature):
-        packets = {}
-        start = perf_counter()
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            jobs = {
-                h: pool.submit(codec_sample, self.output, x.permute(1, 2, 0).numpy(), seed, cap)
-                for h, x in images.items()
-            }
-            for h, job in jobs.items():
-                packet, decoded = job.result()
-                packet["raw"] = images[h]
-                if decoded is not None:
-                    x = _unit(decoded, self.device)
-                    packet["lpips"] = float(self.metric(x, target).item())
-                    feature = _embedding(self.net, x)
-                    packet["semantic"] = float(
-                        (1 - F.cosine_similarity(feature, target_feature)).item()
-                    )
-                packets[h] = packet
-        self.probes += len(packets)
-        self.probe_seconds += perf_counter() - start
-        return packets
 
     @torch.no_grad()
     def collect(self, seed, cap, pair):
@@ -265,7 +213,7 @@ class _Trainer:
                         scale=max(0.002, abs(float(response))),
                         error=float(error),
                     )
-                packets = self._measure(images, seed, cap, target, target_feature)
+                packets = self._measure(images, cap, target, target_feature)
                 row["packet"] = packets.pop(0)
                 for hop, packet in packets.items():
                     row["branches"][hop]["packet"] = packet
@@ -331,21 +279,6 @@ class _Trainer:
         loss = loss + 0.13 * (stop + route) if self.latent else loss + 0.13 * stop + 0.13 * route
         return loss, image
 
-    def _semantic(self, image, target, bank, i, center, projection, cap, seed):
-        raw = _pixels(image).permute(1, 2, 0).numpy()
-        packet, decoded = codec_sample(self.output, raw, seed, cap)
-        if decoded is not None:
-            # Use the actual decode in the forward pass and the identity gradient.
-            image = image + (_unit(decoded, self.device) - image).detach()
-        feature = _embedding(self.net, image)
-        fidelity = (1 - F.cosine_similarity(feature, target)).mean()
-        if not packet["delivered"]:
-            return 0.65 * fidelity
-        projected = ((feature - center) @ projection)[0]
-        _, population = population_distance(projected, bank, i)
-        bank[i] = projected.detach()
-        return 1.5 * fidelity + 0.075 * population
-
     def _noise_loss(self, real, cap, seed, rng):
         native = self.native
         margin = native.horizon // 20
@@ -354,13 +287,13 @@ class _Trainer:
             source = real.to(self.device)
             if self.latent:
                 source = native.encode(source).float()
-            alpha = native.alpha[native.times[index]]
             gen = torch.Generator(device=self.device).manual_seed(seed)
             noise = torch.randn(source.shape, device=self.device, dtype=source.dtype, generator=gen)
             if hasattr(native, "flow_grid"):
                 signal = index / native.horizon
                 state = signal * source + (1 - signal) * noise
             else:
+                alpha = native.alpha[native.times[index]]
                 state = alpha.sqrt() * source + (1 - alpha).sqrt() * noise
             _, clean = self.raw_step(native, state, index, seed)
         corrected = self.policy.step(clean, (index + 1) / native.horizon, cap)["corrected"]
@@ -369,127 +302,3 @@ class _Trainer:
             return F.mse_loss(est, noise) * min(1.0, ((1 - signal) / signal) ** 2)
         eps = (state - alpha.sqrt() * corrected) / (1 - alpha).sqrt()
         return F.mse_loss(eps, noise) * min(1.0, float((1 - alpha) / alpha))
-
-    def fit(self, round_id, seeds, teachers, reference, noise_batches, updates, folder):
-        samples = {cap: [] for cap in CAPS}
-        for seed in seeds:
-            for cap in CAPS:
-                # Labels can exceed 2 GiB per round in pixel space. Each shard
-                # lives only for this fit. Map the tensors on demand by visit.
-                path = folder / f"{seed}-{cap}.pt"
-                torch.save(self.collect(seed, cap, teachers[seed]), path)
-                samples[cap].append(
-                    torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-                )
-            print(
-                "router labels",
-                round_id,
-                seed,
-                "probes",
-                self.probes,
-                "probe and scoring seconds",
-                round(self.probe_seconds, 2),
-                flush=True,
-            )
-
-        real, center, projection = reference
-        policy = self.policy.requires_grad_(True)
-        policy.adapter.delivery.requires_grad_(False)
-        torch.manual_seed(self.seed + round_id)
-        groups = [
-            dict(params=[p for p in getattr(policy, name).parameters() if p.requires_grad], lr=lr)
-            for name, lr in RATES.items()
-        ]
-        optimizer = torch.optim.AdamW(groups, weight_decay=0.001)
-        with torch.no_grad():
-            targets = torch.cat(
-                [
-                    _embedding(self.net, _unit(teachers[seed]["full_rgb"], self.device))
-                    for seed in seeds
-                ]
-            )
-        banks = {cap: ((targets - center) @ projection).detach().clone() for cap in CAPS}
-        history = []
-        used = []
-        for step in range(updates):
-            rng = np.random.default_rng([self.seed, round_id, step])
-            optimizer.zero_grad(set_to_none=True)
-            total = 0.0
-            for channel, cap in enumerate(CAPS):
-                i, k = _visit(len(seeds), step, round_id, channel, self.seed)
-                seed = seeds[i]
-                loss, image = self._loss(cap, teachers[seed], samples[cap][i][k], rng)
-                if step % 3 == 0:
-                    loss = loss + self._semantic(
-                        image, targets[i : i + 1], banks[cap], i, center, projection, cap, seed
-                    )
-                (loss / len(CAPS)).backward()
-                total += float(loss.detach()) / len(CAPS)
-                if step % 4 == 0:
-                    # Accumulate one image at a time to bound VQ/U-Net memory.
-                    # The mean weight per budget is independent of batch size.
-                    slot = (step // 4) * len(CAPS) + channel
-                    ids = noise_batches[slot]
-                    weight = 0.30 / (len(CAPS) * len(ids))
-                    for index in ids:
-                        index = int(index)
-                        source = _unit(_read(real[index]), self.device)
-                        extra = self._noise_loss(source, cap, self.seed + index, rng)
-                        (weight * extra).backward()
-                        total += weight * float(extra.detach())
-                        used.append(index)
-            torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0, error_if_nonfinite=True)
-            optimizer.step()
-            history.append(total)
-            if (step + 1) % 32 == 0 or step + 1 == updates:
-                print(
-                    "router fit",
-                    round_id,
-                    step + 1,
-                    "/",
-                    updates,
-                    "loss",
-                    np.mean(history[-32:]),
-                    flush=True,
-                )
-        policy.zero_grad(set_to_none=True)
-        policy.requires_grad_(False)
-        print("router round", round_id, "real images", len(used), flush=True)
-        return used
-
-
-def train_router(
-    model,
-    native,
-    controller,
-    real,
-    output,
-    device,
-    teachers,
-    *,
-    seed,
-    updates=UPDATES,
-    round_size=ROUND_SIZE,
-):
-    """Refit the bootstrapped controller twice and save its frozen inference state."""
-    if round_size < 2 or len(teachers) < 2 * round_size:
-        raise ValueError("Expected two disjoint batches of teacher seeds")
-    if updates == UPDATES and (
-        len(real) != 2048 or round_size != ROUND_SIZE or len(teachers) != 128
-    ):
-        raise ValueError("Expected 2,048 real images and two 48-seed batches from 128 teachers")
-    batches = _noise_schedule(len(real), updates, seed)
-    trainer = _Trainer(model, native, controller, output, device, seed)
-    reference = _reference(trainer.net, real, device)
-    seen = []
-    for i, noise_batches in enumerate(batches):
-        seeds = list(teachers)[i * round_size : (i + 1) * round_size]
-        with TemporaryDirectory(dir=trainer.output) as tmp:
-            seen.extend(
-                trainer.fit(i + 1, seeds, teachers, reference, noise_batches, updates, Path(tmp))
-            )
-    if sorted(seen) != list(range(len(real))):
-        raise RuntimeError("Incomplete real-image noise supervision")
-    path = trainer.output / "model.pt"
-    torch.save({key: value.detach().cpu() for key, value in controller.state_dict().items()}, path)
-    return path

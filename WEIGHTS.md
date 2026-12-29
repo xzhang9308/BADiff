@@ -1,6 +1,6 @@
 # Public weights
 
-BADiff learns every controller and output head from scratch for each model, dataset and step count. Prepare only the frozen backbone for your chosen run. The same verified backbone directory can serve several step counts. Use a separate run directory for each.
+Prepare one frozen backbone per model and dataset. BADiff learns the controller, adapters and output layers from scratch. The resulting checkpoint covers all supported step counts and bitrates for that pair.
 
 The commands below assume an installed package and a working directory with space for the downloads and the prepared copy. Obtain each model under its own terms. Downloads are separate from `python -m badiff.assets`, which reads local files, checks the [SHA-256 pins](src/badiff/assets.py) and writes a **new** directory named `<dataset>-<model>`. Keep that directory unchanged. Training and evaluation repeat the checks.
 

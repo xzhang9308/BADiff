@@ -6,17 +6,14 @@
 """One disposable engineering check on the real grid. No prior BADiff weights."""
 
 import json
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from time import perf_counter
 
 import torch
 from torch.nn import functional as F
 
-from . import ddim, ldm
+from .grids import engines
 from .codec import encode
-from .common import CAPS, stage_seed
-from .router import TrajectoryModel
+from .common import CAPS
 
 
 def _delivery(image, cap):
@@ -28,24 +25,17 @@ def _delivery(image, cap):
 
 
 def smoke(args, device):
-    """Check native generation, five direct byte searches, replay and gradients."""
+    """Check native generation, direct byte searches, replay and gradients."""
     device = torch.device(device)
     start = perf_counter()
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
 
-    def key(stage):
-        return stage_seed(args.dataset, args.model, args.steps, "smoke-" + stage)
-
-    seed = 20300000 + key("trajectory") % 100000
-    builder, policy = (
-        (ddim, TrajectoryModel) if args.model == "ddim" else (ldm, ldm.policy_for(args.backbone))
-    )
-    with TemporaryDirectory() as tmp, torch.random.fork_rng(devices=[]):
-        torch.default_generator.manual_seed(key("controller"))
-        router = Path(tmp) / "model.pt"
-        torch.save(policy(args.steps).state_dict(), router)
-        engine = builder.build(args.backbone, router, None, args.steps, device, seed=key("joint"))
+    seed = 20300000 + args.steps
+    engine = engines(args.model, args.backbone, device, grids=(args.steps,), testing=True)[
+        args.steps
+    ]
+    engine.policy.check_grid(engine.native)
 
     frozen = [engine.native.net, engine.policy]
     if args.model != "ddim":
@@ -70,7 +60,7 @@ def smoke(args, device):
     checks = []
     chosen = None
     with torch.no_grad():
-        for cap in CAPS:
+        for cap in (2048, *CAPS, 16384):
             # Force an early exit at the first legal visit on this untrained policy.
             images, route, frame = engine.generate(seed, cap, lambda *_: True, capture=True)
             replay = engine.replay(frame, seed, cap)

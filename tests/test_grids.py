@@ -3,21 +3,18 @@
 # Non-Commercial Use Only.
 # See LICENSE for details.
 
-"""CPU checks for the independent native grids. No weights, images or codecs required."""
+"""CPU checks for the shared controller on native grids. No weights, images or codecs required."""
 
 import unittest
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import numpy as np
 import torch
 
-from badiff import bootstrap, ddim, ldm
-from badiff.common import HOPS, STEPS, stage_seed, timesteps, valid_hops
+from badiff import bootstrap, ddim, grids, ldm
+from badiff.common import GRIDS, HOPS, STEPS, TEST, timesteps, valid_hops
 from badiff.router import NativeTrajectoryModel, TrajectoryModel
-from badiff.trajectory import PROGRESS, _noise_schedule, _observe_now
+from badiff.trajectory import PROGRESS, _observe_now
 
 
 def _native(steps, latent):
@@ -25,6 +22,7 @@ def _native(steps, latent):
         return SimpleNamespace(pred_original_sample=state, prev_sample=state)
 
     native = SimpleNamespace(
+        device=torch.device("cpu"),
         horizon=steps,
         times=timesteps(steps, latent),
         alpha=torch.linspace(0.999, 0.4, 1000),
@@ -44,6 +42,7 @@ def _native(steps, latent):
             )
     else:
         native.step = lambda x, i: (x * 0.1, advance(None, i, x))
+    native.grid_info, native.spans = grids.geometry(native)
     return native
 
 
@@ -51,7 +50,7 @@ class GridTests(unittest.TestCase):
     def test_supervision_on_every_legal_path(self):
         # Merge paths with the same position and count. The next decision
         # depends only on those two values and the policy's chosen hop.
-        for n in STEPS:
+        for n in GRIDS:
             counts = [set() for _ in range(n)]
             counts[0].add(0)
             for index in range(n - 1):
@@ -64,64 +63,57 @@ class GridTests(unittest.TestCase):
             self.assertTrue(_observe_now(n, n, 0, len(PROGRESS) - 1))
         self.assertTrue(_observe_now(92, 100, 8, 5))
 
-    def test_real_image_coverage(self):
-        for n in STEPS:
-            seed = stage_seed("church", "ddim", n, "router")
-            rounds = _noise_schedule(2048, 768, seed)
-            all_ids = []
-            for batches in rounds:
-                self.assertEqual(len(batches), 384)
-                self.assertEqual({len(ids) for ids in batches}, {2, 3})
-                part = np.concatenate(batches)
-                self.assertEqual(len(set(part)), 1024)
-                all_ids.extend(part)
-            self.assertEqual(sorted(all_ids), list(range(2048)))
-
-    def test_seeds_and_grid_identity(self):
-        settings = (("celeba", "ddim"), ("bedroom", "ddim"), ("church", "ddim"), ("celeba", "ldm"))
-        seeds = {
-            stage_seed(dataset, model, n, stage)
-            for dataset, model in settings
-            for n in STEPS
-            for stage in ("bootstrap", "router", "initialize", "joint-order")
-        }
-        self.assertEqual(len(seeds), 48)
-        self.assertTrue(all(0 <= s < 2**31 for s in seeds))
+    def test_training_and_evaluation_grids(self):
+        self.assertEqual(GRIDS, tuple(range(100, 401, 50)))
+        self.assertEqual(set(TEST) - set(GRIDS), {125, 275, 375, 500})
+        for family in ("ddim", "ldm", "dit"):
+            for n in TEST:
+                times = grids.grid_times(family, n)
+                self.assertEqual(len(times), n)
+                self.assertTrue(all(i > j for i, j in zip(times, times[1:])))
+                if n in STEPS:
+                    stride = 1000 // n
+                    first = 999 if family == "ddim" else 1000 - stride
+                    self.assertEqual(times, tuple(range(first, -1, -stride)))
+            for n in (50, 100.0, 1000):
+                with self.assertRaises(ValueError):
+                    grids.grid_times(family, n)
         with self.assertRaises(ValueError):
-            TrajectoryModel(400)
-        with self.assertRaises(RuntimeError):
-            TrajectoryModel(200).load_state_dict(TrajectoryModel(100).state_dict())
-        with self.assertRaises(ValueError):
-            NativeTrajectoryModel(100).check_grid(_native(100, False))
+            grids.grid_times("unknown", 100)
 
-    def test_unknown_seed_requests(self):
-        for request in (
-            ("ffhq", "ddim", 100, "controller"),
-            ("celeba", "unknown", 100, "controller"),
-            ("unknown", "dit", 500, "controller"),
-            ("ffhq", "ldm", 50, "controller"),
-            ("celeba", "ddim", 100.0, "controller"),
-            ("celeba", "ddim", 100, "unknown"),
-        ):
-            with self.subTest(request=request), self.assertRaises(ValueError):
-                stage_seed(*request)
-
-    def test_teacher_cache_identity(self):
-        native = _native(100, False)
-        fixture = ({"full_rgb": torch.ones(3, 4, 4)}, [(17, 10240)], [(21, 22, 23)])
-        with TemporaryDirectory() as tmp, patch.object(
-            bootstrap, "_collect_seed", return_value=fixture
-        ) as collect:
-            cache = Path(tmp)
-            for _ in range(2):
-                bootstrap._collect(native, [17], "cpu", 5, cache)
-            self.assertEqual(collect.call_count, 1)
-            with self.assertRaises(ValueError):
-                bootstrap._collect(native, [17], "cpu", 6, cache)
-            with (cache / "17.pt").open("ab") as file:
-                file.write(b"damaged")
-            with self.assertRaises(ValueError):
-                bootstrap._collect(native, [17], "cpu", 5, cache)
+    def test_exact_successor_and_terminal_time(self):
+        alpha = torch.linspace(0.9985, 0.0001, 1000)
+        for latent in (False, True):
+            final = alpha[0] if latent else torch.tensor(1.0)
+            source = SimpleNamespace(
+                alpha=alpha,
+                device=alpha.device,
+                scheduler=SimpleNamespace(init_noise_sigma=1.0, final_alpha_cumprod=final),
+            )
+            for n in TEST:
+                native = grids._view(source, "ldm" if latent else "ddim", n)
+                a = alpha[list(native.times)]
+                b = torch.cat((a[1:], final[None]))
+                clean = torch.tensor(3.0 if latent else 0.15)
+                noise = torch.tensor(-0.18)
+                states = a.sqrt() * clean + (1 - a).sqrt() * noise
+                for i in (0, 1, n // 2, n - 2, n - 1):
+                    result = native.scheduler.step(noise, native.times[i], states[i])
+                    torch.testing.assert_close(result.pred_original_sample, clean)
+                    expected = b[i].sqrt() * clean + (1 - b[i]).sqrt() * noise
+                    torch.testing.assert_close(result.prev_sample, expected)
+                if latent:
+                    for h in HOPS:
+                        scale, signal, sigma = native.transitions[h]
+                        torch.testing.assert_close(signal * clean + sigma * noise, states[h:])
+                        torch.testing.assert_close(
+                            scale, signal - sigma * (a[:-h] / (1 - a[:-h])).sqrt()
+                        )
+                else:
+                    result = native.scheduler.step(
+                        torch.tensor(0.0), native.times[-1], torch.tensor(3.0)
+                    )
+                    torch.testing.assert_close(result.pred_original_sample, torch.tensor(1.0))
 
     def test_sparse_anchors(self):
         for latent in (False, True):
@@ -143,9 +135,11 @@ class GridTests(unittest.TestCase):
                 (False, TrajectoryModel, ddim.DDIM),
                 (True, NativeTrajectoryModel, ldm.LDM),
             ):
-                native, policy = _native(n, latent), cls(n)
+                native = _native(n, latent)
+                policy = cls(native)
                 out = policy.step(native.initial(0), 0.5, 10240, calls=n // 2)
                 self.assertEqual("image" in out, not latent)
+                self.assertEqual(out["control"].shape, (1, 41))
                 self.assertEqual(float(out["control"][0, 25]), 0.5)
                 self._exercise(native, policy, sampler)
                 if n == 500:
@@ -158,7 +152,7 @@ class GridTests(unittest.TestCase):
                 corrected=x,
                 thumbnail=None,
                 route_logits=x.new_tensor([[3, 2, 1, 0] if dense else [0, 1, 2, 3]]),
-                control=x.new_zeros(1, 38),
+                control=x.new_zeros(1, 41),
             )
 
         def predict(native, state, *args):
